@@ -2,6 +2,34 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.6.4] - 2026-12-10
+
+### 变更
+- 首页「CPU 频率」直接显示当前最大处理器上限（如「634 MHz · 上限 30%」），开了节能一眼能确认是否生效。
+- 「CPU 频率」的悬停说明与模式完成弹窗补充：任务管理器里的「基准速度 1.90GHz」是标称值，不是当前频率；30% 上限下约 1.0GHz 属正常。
+
+## [1.6.3] - 2026-12-10
+
+### 优化
+- 管理员运行时直接写策略注册表，不再启动 PowerShell：写节电策略从 0.6~1.4 秒降到几十毫秒。
+- 处理器/散热/睿频/关屏/睡眠、切换计划、立即生效改用系统 API（PowrProf），一次切换少启动十几次 `powercfg.exe`。
+- 所有改动都保留回退：非管理员或 API 调用失败时自动走原来的 `powercfg`/PowerShell 方式，行为不变。
+
+## [1.6.2] - 2026-12-10
+
+### 变更
+- 点窗口右上角 X 直接退出程序（不再最小化到托盘），托盘图标与定时器随窗口一起释放；设置页说明与名词提示同步更新。
+
+## [1.6.1] - 2026-12-10
+
+### 修复
+- 管理员运行时不再走计划任务：直接执行策略脚本，切换模式从 22~25 秒回到 3~4 秒（日志中的 20 秒空等消失）。
+- 「是否已安装」改用安装标记文件判断，不再用 `schtasks /Query`（普通用户会被拒绝访问，导致误判为未安装）。
+- 后台任务等待上限 20 秒降到 4 秒；本次运行内一旦失败就标记不可用，不再反复等待。
+- 安装后立即做一次 ping 自检（6 秒）：失败则删除标记并提示「本机拦截了后台任务，已回退」，避免假成功。
+- 计划任务显式设置「允许使用电池时运行」，修复笔记本电池供电时任务不执行、永远拿不到结果的问题。
+- 确认框按身份显示提示：管理员运行时不再提示「首次会弹 UAC」。
+
 ## [1.6.0] - 2026-11-28
 
 ### 新增
@@ -162,6 +190,10 @@
 - `build.bat` 一键编译 GUI 与 CLI 两个版本。
 - 脱敏处理：移除本机用户名、机器名、显示器型号与私有路径，提供脱敏日志示例。
 
+[1.6.4]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.4
+[1.6.3]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.3
+[1.6.2]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.2
+[1.6.1]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.1
 [1.6.0]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.0
 [1.5.5]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.5.5
 [1.5.4]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.5.4

@@ -15,7 +15,7 @@ namespace BrightnessApp
 {
     static class Program
     {
-        public const string Version = "1.6.0";
+        public const string Version = "1.6.4";
         public const string AppName = "屏亮管家";
 
         [STAThread]
@@ -702,6 +702,67 @@ namespace BrightnessApp
         static extern uint PowerSetActiveOverlayScheme(Guid scheme);
 
         [DllImport("powrprof.dll")]
+        static extern uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
+
+        [DllImport("powrprof.dll")]
+        static extern uint PowerSetActiveScheme(IntPtr userRootPowerKey, ref Guid schemeGuid);
+
+        [DllImport("powrprof.dll")]
+        static extern uint PowerWriteACValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, uint value);
+
+        [DllImport("powrprof.dll")]
+        static extern uint PowerWriteDCValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, uint value);
+
+        [DllImport("powrprof.dll")]
+        static extern uint PowerReadACValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, out uint value);
+
+        [DllImport("powrprof.dll")]
+        static extern uint PowerReadDCValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, out uint value);
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr hMem);
+
+        // 读当前激活的电源计划 GUID（失败返回 false）
+        static bool TryGetActiveScheme(out Guid scheme)
+        {
+            scheme = Guid.Empty;
+            IntPtr p = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out p) != 0 || p == IntPtr.Zero) return false;
+                scheme = (Guid)Marshal.PtrToStructure(p, typeof(Guid));
+                return scheme != Guid.Empty;
+            }
+            catch { return false; }
+            finally
+            {
+                if (p != IntPtr.Zero) { try { LocalFree(p); } catch { } }
+            }
+        }
+
+        // 直接写当前计划的 AC/DC 值：比启动 powercfg.exe 快约 60ms/次
+        static bool WriteValue(bool ac, Guid sub, Guid setting, int value, out string err)
+        {
+            err = "";
+            try
+            {
+                Guid scheme;
+                if (!TryGetActiveScheme(out scheme)) { err = "读取当前电源计划失败"; return false; }
+
+                uint rc = ac
+                    ? PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, (uint)value)
+                    : PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, (uint)value);
+                if (rc != 0)
+                {
+                    err = rc == 5 ? "需要管理员权限" : ("返回码 " + rc);
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex) { err = ex.Message; return false; }
+        }
+
+        [DllImport("powrprof.dll")]
         static extern uint PowerGetActualOverlayScheme(out Guid scheme);
 
         [DllImport("powrprof.dll")]
@@ -825,6 +886,14 @@ namespace BrightnessApp
 
         public static bool SetScheme(string guid, out string err)
         {
+            err = "";
+            try
+            {
+                Guid g = new Guid(guid);
+                if (PowerSetActiveScheme(IntPtr.Zero, ref g) == 0) return true;
+            }
+            catch { }
+
             int code;
             string text = Run("/setactive " + guid, out code);
             err = code == 0 ? "" : Clean(text, code);
@@ -875,6 +944,16 @@ namespace BrightnessApp
 
         public static bool SetValue(bool ac, string sub, string setting, int value, out string err)
         {
+            err = "";
+            // 优先用系统 API 直接写：省掉每次启动 powercfg.exe 的约 60ms；失败则回退命令行
+            try
+            {
+                Guid gSub = new Guid(sub);
+                Guid gSet = new Guid(setting);
+                if (WriteValue(ac, gSub, gSet, value, out err)) return true;
+            }
+            catch { }
+
             string args = (ac ? "/setacvalueindex " : "/setdcvalueindex ")
                 + "SCHEME_CURRENT " + sub + " " + setting + " " + value;
             int code;
@@ -917,10 +996,38 @@ namespace BrightnessApp
 
         public static bool Activate(out string err)
         {
+            err = "";
+            try
+            {
+                Guid g;
+                if (TryGetActiveScheme(out g) && PowerSetActiveScheme(IntPtr.Zero, ref g) == 0) return true;
+            }
+            catch { }
+
             int code;
             string text = Run("/setactive SCHEME_CURRENT", out code);
             err = code == 0 ? "" : Clean(text, code);
             return code == 0;
+        }
+
+        // 读取当前电源计划的最大处理器状态（AC/DC），用于界面展示，避免用户被任务管理器的「基准速度」误导
+        public static bool TryGetMaxCpu(out int ac, out int dc)
+        {
+            ac = -1;
+            dc = -1;
+            try
+            {
+                Guid scheme;
+                if (!TryGetActiveScheme(out scheme)) return false;
+
+                Guid sub = new Guid(SubProcessor);
+                Guid set = new Guid(SetMaxCpuId);
+                uint v;
+                if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref set, out v) == 0) ac = (int)v;
+                if (PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref set, out v) == 0) dc = (int)v;
+                return ac >= 0 || dc >= 0;
+            }
+            catch { return false; }
         }
 
         static string Clean(string text, int code)
@@ -1916,7 +2023,9 @@ namespace BrightnessApp
         // 首次需要一次 UAC 安装后台任务，之后不再弹窗
         static string UacHint()
         {
-            if (PolicyRunner.IsInstalled())
+            if (PowerCtl.IsAdmin())
+                return "当前已以管理员身份运行，整个过程无需管理员授权。";
+            if (PolicyRunner.IsInstalled() && !PolicyRunner.TaskUnavailable)
                 return "免授权后台任务已就绪，整个过程不会弹出管理员授权窗口。";
             return "首次使用会弹一次管理员授权（UAC），用于安装免授权后台任务，请点「是」；"
                  + "安装完成后切换模式不再弹窗。若拒绝授权，本次会退回逐次授权的方式。";
@@ -2050,7 +2159,6 @@ namespace BrightnessApp
         Panel[] _pages;
 
         NotifyIcon _tray;
-        bool _exiting;
         bool _msgSticky;
 
         Timer _debounce;
@@ -2452,7 +2560,7 @@ namespace BrightnessApp
 
             var l2 = new Label
             {
-                Text = "关闭窗口后驻留托盘，双击托盘图标可再次打开。",
+                Text = "点右上角关闭会直接退出；想留在后台请最小化窗口。",
                 AutoSize = false,
                 ForeColor = Color.FromArgb(70, 74, 84)
             };
@@ -2479,11 +2587,11 @@ namespace BrightnessApp
             var btnDisp = MakeButton("系统显示设置", 116, (s, e) => StartSafe("explorer.exe", "ms-settings:display"));
             btnDisp.Location = new Point(122, 194);
 
-            Tip(_chkAuto, "开机时自动启动本程序并驻留托盘，方便用快捷键调亮度。");
+            Tip(_chkAuto, "开机时自动启动本程序，方便随时调亮度。");
             Tip(btnPower, "打开 Windows 自带的「电源选项」控制面板。");
             Tip(btnDisp, "打开 Windows 的「显示设置」，可调整分辨率、缩放、多显示器排列等。");
             Tip(l1, "全局快捷键：按住 Ctrl+Alt 再按 ↑ / ↓，亮度提高/降低 5%。");
-            Tip(l2, "点窗口右上角关闭时程序不退出，而是缩到托盘继续运行；双击托盘图标可重新打开。");
+            Tip(l2, "关闭按钮会直接退出程序；如果只是暂时不用，请点最小化。");
 
             gb.Controls.Add(_chkAuto);
             gb.Controls.Add(chkTips);
@@ -2867,8 +2975,8 @@ namespace BrightnessApp
         void ShowModeResult(bool perf, List<string> errs)
         {
             string ok = perf
-                ? "已释放全部性能：处理器不再降频、散热主动、插电节电已关闭。\r\n\r\n适合插电做重活，会更耗电，发热和风扇噪音也会增加。"
-                : "超级节能已开启：插电和电池都锁定最省电（处理器 30%、被动散热、关闭睿频）。\r\n\r\n性能会明显下降，但更省电、机器更凉。";
+                ? "已释放全部性能：处理器不再降频、散热主动、插电节电已关闭。\r\n\r\n适合插电做重活，会更耗电，发热和风扇噪音也会增加。\r\n\r\n想确认是否生效：看首页「CPU 频率」，应接近 1.9GHz；任务管理器里的「基准速度」是标称值，不是当前频率。"
+                : "超级节能已开启：插电和电池都锁定最省电（处理器 30%、被动散热、关闭睿频）。\r\n\r\n性能会明显下降，但更省电、机器更凉。\r\n\r\n想确认是否生效：看首页「CPU 频率」，正常应显示 1.0GHz 左右 · 上限 30%；任务管理器里的「基准速度 1.90GHz」是标称值，不是当前频率。";
 
             if (errs.Count > 0)
             {
@@ -4012,7 +4120,6 @@ namespace BrightnessApp
                 psi.Verb = "runas";
                 Process.Start(psi);
                 LogStore.Write("CONFIG", "relaunch as admin");
-                _exiting = true;
                 Close();
             }
             catch
@@ -4027,7 +4134,9 @@ namespace BrightnessApp
             switch (key)
             {
                 case "CPU 频率":
-                    return "处理器当前实际运行频率（标称主频 × 性能百分比）。\r\n省电档会明显低于标称频率，性能档会接近或达到最高频率。";
+                    return "处理器当前实际运行频率（标称主频 × 性能百分比），后面是当前的最大处理器上限。\r\n"
+                         + "注意：任务管理器里的「基准速度」是出厂标称值，不是当前频率；要看当前频率请看「速度」这一项，或直接看这里。\r\n"
+                         + "开了超级节能后频率只有 1GHz 左右是正常的（上限 30%）。";
                 case "CPU 占用":
                     return "所有程序合计占用 CPU 的比例。数值高说明当前有程序在大量计算。";
                 case "屏幕型号":
@@ -4558,7 +4667,7 @@ namespace BrightnessApp
             menu.Items.Add(saverItem);
 
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("退出", null, (s, e) => { _exiting = true; Close(); });
+            menu.Items.Add("退出", null, (s, e) => Close());
 
             _tray = new NotifyIcon();
             _tray.Icon = Icon;
@@ -4578,18 +4687,7 @@ namespace BrightnessApp
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!_exiting && e.CloseReason == CloseReason.UserClosing)
-            {
-                e.Cancel = true;
-                Hide();
-                try
-                {
-                    if (_tray != null)
-                        _tray.ShowBalloonTip(1500, Program.AppName, "已最小化到托盘，仍在后台运行。双击图标可再次打开。", ToolTipIcon.Info);
-                }
-                catch { }
-                return;
-            }
+            // 右上角 X：直接退出程序（不再缩到托盘）
             LogStore.Write("CONFIG", "exit reason=" + e.CloseReason);
             base.OnFormClosing(e);
         }
@@ -4731,7 +4829,19 @@ namespace BrightnessApp
         // CPU 频率/占用：每 2 秒刷新，可直观看到性能档、节能档是否生效
         void UpdateCpuMeter()
         {
-            Set("CPU 频率", CpuMeter.FreqText(), false);
+            string text = CpuMeter.FreqText();
+
+            // 同时显示处理器上限：30% 时频率低是正常现象，避免误以为没生效
+            int ac, dc;
+            if (PowerCtl.TryGetMaxCpu(out ac, out dc))
+            {
+                bool online = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online;
+                int cap = online ? ac : dc;
+                if (cap < 0) cap = ac;
+                if (cap > 0) text += " · 上限 " + cap + "%";
+            }
+
+            Set("CPU 频率", text, false);
             Set("CPU 占用", CpuMeter.LoadText(), false);
         }
 
@@ -4930,12 +5040,20 @@ namespace BrightnessApp
         const string ElevateTimeoutText = "等待管理员授权超时（请在 UAC 弹窗上点「是」后重试）";
 
         static bool _installFailed;
+        static bool _taskUnavailable;
 
         // 本次运行内安装失败过就不再反复弹授权
         public static bool AutoInstallFailed
         {
             get { return _installFailed; }
             set { _installFailed = value; }
+        }
+
+        // 本次运行内后台任务执行失败过就不再反复等它
+        public static bool TaskUnavailable
+        {
+            get { return _taskUnavailable; }
+            set { _taskUnavailable = value; }
         }
 
         static string Root
@@ -4946,28 +5064,10 @@ namespace BrightnessApp
         static string RequestPath { get { return Path.Combine(IoDir, "request.txt"); } }
         static string ResultPath { get { return Path.Combine(IoDir, "result.txt"); } }
 
-        // 查询计划任务（不需要管理员）
+        // 是否已安装：看安装标记文件（普通用户可读），不再依赖 schtasks /Query（会对普通用户拒绝访问）
         public static bool IsInstalled()
         {
-            try
-            {
-                var psi = new ProcessStartInfo("schtasks.exe", "/Query /TN \"" + TaskName + "\"");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                using (Process p = Process.Start(psi))
-                {
-                    p.StandardOutput.ReadToEnd();
-                    p.StandardError.ReadToEnd();
-                    if (!p.WaitForExit(5000))
-                    {
-                        try { p.Kill(); } catch { }
-                        return false;
-                    }
-                    return p.ExitCode == 0;
-                }
-            }
+            try { return File.Exists(Path.Combine(Root, "installed.flag")); }
             catch { return false; }
         }
 
@@ -5006,7 +5106,7 @@ namespace BrightnessApp
             return true;
         }
 
-        // 一次性安装后台任务（这一次会弹 UAC）
+        // 一次性安装后台任务（这一次会弹 UAC），装完立即自检一次
         public static bool Install(out string msg)
         {
             msg = "";
@@ -5017,12 +5117,68 @@ namespace BrightnessApp
                 msg = "后台任务安装后仍未找到（可能被安全软件拦截）";
                 return false;
             }
-            try { LogStore.Write("CONFIG", "policy-task: installed"); } catch { }
+
+            // 自检：后台任务能在 6 秒内完成一次 ping，才算真正可用
+            _taskUnavailable = false;
+            if (!Execute("op=ping\r\n", out msg, 6000))
+            {
+                try { File.Delete(Path.Combine(Root, "installed.flag")); } catch { }
+                _taskUnavailable = true;
+                msg = "本机拦截了后台任务，已回退到逐次授权（" + msg + "）";
+                try { LogStore.Write("WARN", "policy-task selftest: " + msg); } catch { }
+                return false;
+            }
+
+            try { LogStore.Write("CONFIG", "policy-task: installed & selftest ok"); } catch { }
+            return true;
+        }
+
+        // 管理员进程内直接执行脚本：不弹 UAC、不经过计划任务
+        public static bool RunDirectScript(string text, string fileName, out string msg)
+        {
+            msg = "";
+            string script = Path.Combine(Path.GetTempPath(), fileName);
+            try
+            {
+                File.WriteAllText(script, text, new UTF8Encoding(false));
+
+                var psi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                using (Process p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd();
+                    string err = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(20000))
+                    {
+                        try { p.Kill(); } catch { }
+                        msg = "策略脚本执行超时";
+                        try { LogStore.Write("WARN", "saver-policy: " + msg); } catch { }
+                        return false;
+                    }
+                    if (p.ExitCode != 0)
+                    {
+                        msg = "策略脚本失败" + (err.Trim().Length > 0 ? "：" + err.Trim() : "（退出码 " + p.ExitCode + "）");
+                        try { LogStore.Write("WARN", "saver-policy: " + msg); } catch { }
+                        return false;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                msg = ex.Message;
+                try { LogStore.Write("WARN", "saver-policy: " + msg); } catch { }
+                return false;
+            }
             return true;
         }
 
         // 通过后台任务执行策略写入：写请求 → 触发任务 → 等待结果（不需要管理员）
-        public static bool Execute(string op, out string msg)
+        public static bool Execute(string op, out string msg, int timeoutMs)
         {
             msg = "";
             if (!IsInstalled()) { msg = "后台任务未安装"; return false; }
@@ -5047,20 +5203,22 @@ namespace BrightnessApp
                     {
                         try { p.Kill(); } catch { }
                         msg = "触发后台任务超时";
+                        _taskUnavailable = true;
                         return false;
                     }
                     if (p.ExitCode != 0)
                     {
                         msg = "无法启动后台任务（错误码 " + p.ExitCode + "）"
                             + (stderr.Trim().Length > 0 ? "：" + stderr.Trim() : "");
+                        _taskUnavailable = true;
                         return false;
                     }
                 }
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                while (sw.ElapsedMilliseconds < 20000)
+                while (sw.ElapsedMilliseconds < timeoutMs)
                 {
-                    System.Threading.Thread.Sleep(150);
+                    System.Threading.Thread.Sleep(120);
                     if (!File.Exists(ResultPath)) continue;
                     string r = "";
                     try { r = File.ReadAllText(ResultPath).Trim(); } catch { continue; }
@@ -5071,15 +5229,18 @@ namespace BrightnessApp
                         msg = code == "no-request" ? "后台任务没读到请求文件"
                             : code == "bad-request" ? "请求格式被后台任务拒绝"
                             : "后台任务执行失败";
+                        _taskUnavailable = true;
                         return false;
                     }
                 }
-                msg = "后台任务 20 秒内未完成";
+                msg = "后台任务 " + (timeoutMs / 1000) + " 秒内未完成";
+                _taskUnavailable = true;
                 return false;
             }
             catch (Exception ex)
             {
                 msg = ex.Message;
+                _taskUnavailable = true;
                 return false;
             }
         }
@@ -5101,13 +5262,19 @@ namespace BrightnessApp
             sb.AppendLine("icacls $io /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null");
             sb.AppendLine("$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + (Join-Path $dir 'runner.ps1') + '\"')");
             sb.AppendLine("$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest");
-            sb.AppendLine("Register-ScheduledTask -TaskName '" + TaskName + "' -Action $action -Principal $principal -Force | Out-Null");
-            sb.AppendLine("$svc = New-Object -ComObject Schedule.Service");
-            sb.AppendLine("$svc.Connect()");
-            sb.AppendLine("$t = $svc.GetFolder('\\').GetTask('" + TaskName + "')");
-            sb.AppendLine("$sd = $t.GetSecurityDescriptor(0)");
-            sb.AppendLine("if ($sd -notmatch 'GRGX;;;BU') { $t.SetSecurityDescriptor(([regex]::Replace($sd, '^(D:[A-Z]*)', '$1(A;;GRGX;;;BU)')), 0) }");
+            // 关键：默认设置会在「使用电池」时禁止运行，笔记本上任务就永远不执行
+            sb.AppendLine("$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)");
+            sb.AppendLine("Register-ScheduledTask -TaskName '" + TaskName + "' -Action $action -Principal $principal -Settings $settings -Force | Out-Null");
+            // 允许普通用户运行该任务；失败不影响主流程（安装后仍会自检）
+            sb.AppendLine("try {");
+            sb.AppendLine("  $svc = New-Object -ComObject Schedule.Service");
+            sb.AppendLine("  $svc.Connect()");
+            sb.AppendLine("  $t = $svc.GetFolder('\\').GetTask('" + TaskName + "')");
+            sb.AppendLine("  $sd = $t.GetSecurityDescriptor(0)");
+            sb.AppendLine("  if ($sd -notmatch 'GRGX;;;BU') { $t.SetSecurityDescriptor(([regex]::Replace($sd, '^(D:[A-Z]*)', '$1(A;;GRGX;;;BU)')), 0) }");
+            sb.AppendLine("} catch { }");
             sb.AppendLine("if (-not (Test-Path (Join-Path $dir 'runner.ps1'))) { throw 'runner missing' }");
+            sb.AppendLine("Set-Content -LiteralPath (Join-Path $dir 'installed.flag') -Value '1' -Encoding ASCII");
             return sb.ToString();
         }
 
@@ -5128,12 +5295,13 @@ namespace BrightnessApp
             sb.AppendLine("  $s = $line.Trim()");
             sb.AppendLine("  if (-not $s) { continue }");
             sb.AppendLine("  if ($s -match '^id=([0-9]+)$') { $id = $Matches[1]; continue }");
-            sb.AppendLine("  if ($s -match '^op=(set|remove)$') { $op = $Matches[1]; continue }");
+            sb.AppendLine("  if ($s -match '^op=(set|remove|ping)$') { $op = $Matches[1]; continue }");
             sb.AppendLine("  if ($s -match '^ac=(none|[0-9]{1,3})$') { $ac = $Matches[1]; continue }");
             sb.AppendLine("  if ($s -match '^dc=(none|[0-9]{1,3})$') { $dc = $Matches[1]; continue }");
             sb.AppendLine("  $bad = $true");
             sb.AppendLine("}");
             sb.AppendLine("if ($bad -or $id -eq '' -or $op -eq '') { Set-Content -LiteralPath $res -Value ('ERR ' + $id + ' bad-request'); exit 1 }");
+            sb.AppendLine("if ($op -eq 'ping') { Set-Content -LiteralPath $res -Value ('OK ' + $id); exit 0 }");
             sb.AppendLine("if ($op -eq 'remove') {");
             sb.AppendLine("  Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue");
             sb.AppendLine("} else {");
@@ -5217,12 +5385,77 @@ namespace BrightnessApp
                 sb.AppendLine("New-ItemProperty -Path $key -Name " + name + " -Value " + val + " -PropertyType DWord -Force | Out-Null");
         }
 
-        // 优先走免 UAC 的后台任务；不可用时回退到直接提权
+        // 管理员进程内直接写策略注册表（不走 PowerShell），写完后后台刷新组策略
+        const string PolicyKeyPath = @"SOFTWARE\Policies\Microsoft\Power\PowerSettings\E69653CA-CF7F-4F05-AA73-CB833FA90AD4";
+
+        static bool ApplyOpDirect(string op, out string msg)
+        {
+            msg = "";
+            try
+            {
+                bool remove = false;
+                string ac = null, dc = null;
+                foreach (string raw in op.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string line = raw.Trim();
+                    if (line == "op=remove") remove = true;
+                    else if (line.StartsWith("ac=")) ac = line.Substring(3);
+                    else if (line.StartsWith("dc=")) dc = line.Substring(3);
+                }
+
+                if (remove)
+                {
+                    Registry.LocalMachine.DeleteSubKeyTree(PolicyKeyPath, false);
+                }
+                else
+                {
+                    using (RegistryKey k = Registry.LocalMachine.CreateSubKey(PolicyKeyPath))
+                    {
+                        if (k == null) throw new InvalidOperationException("无法打开策略键");
+                        WriteRegValue(k, "ACSettingIndex", ac);
+                        WriteRegValue(k, "DCSettingIndex", dc);
+                    }
+                }
+
+                try
+                {
+                    Process.Start(new ProcessStartInfo("gpupdate.exe", "/target:computer")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    });
+                }
+                catch { }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                msg = ex.Message;
+                return false;
+            }
+        }
+
+        static void WriteRegValue(RegistryKey k, string name, string val)
+        {
+            if (val == null) return;
+            if (val == "none") k.DeleteValue(name, false);
+            else k.SetValue(name, Convert.ToInt32(val), RegistryValueKind.DWord);
+        }
+
+        // 管理员进程：直接执行脚本；普通进程：优先免 UAC 后台任务，失败再回退逐次提权
         static bool RunPolicy(string op, out string msg)
         {
             msg = "";
+            if (PowerCtl.IsAdmin())
+            {
+                if (ApplyOpDirect(op, out msg)) return true;
+                try { LogStore.Write("WARN", "policy-direct: " + msg + "；改用脚本"); } catch { }
+                return PolicyRunner.RunDirectScript(ScriptFromOp(op), "saver-policy.ps1", out msg);
+            }
+
             bool installed = PolicyRunner.IsInstalled();
-            if (!installed && !PolicyRunner.AutoInstallFailed)
+            if (!installed && !PolicyRunner.AutoInstallFailed && !PolicyRunner.TaskUnavailable)
             {
                 string imsg;
                 installed = PolicyRunner.Install(out imsg);
@@ -5232,9 +5465,9 @@ namespace BrightnessApp
                     try { LogStore.Write("WARN", "policy-task install: " + imsg); } catch { }
                 }
             }
-            if (installed)
+            if (installed && !PolicyRunner.TaskUnavailable)
             {
-                if (PolicyRunner.Execute(op, out msg)) return true;
+                if (PolicyRunner.Execute(op, out msg, 4000)) return true;
                 try { LogStore.Write("WARN", "policy-task: " + msg + "；改用直接提权"); } catch { }
             }
             return PolicyRunner.RunElevatedScript(ScriptFromOp(op), "saver-policy.ps1", out msg);
