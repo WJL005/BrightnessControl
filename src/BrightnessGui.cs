@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -15,7 +16,7 @@ namespace BrightnessApp
 {
     static class Program
     {
-        public const string Version = "1.6.4";
+        public const string Version = "1.6.8";
         public const string AppName = "屏亮管家";
 
         [STAThread]
@@ -2003,6 +2004,107 @@ namespace BrightnessApp
         }
     }
 
+    // 带倒计时的对话框：确认框 2 秒后自动执行，完成框 3 秒后自动关闭
+    class AutoDialog : Form
+    {
+        readonly Timer _timer = new Timer();
+        readonly bool _confirm;
+        int _left;
+        readonly Label _count = new Label();
+
+        public AutoDialog(string title, string text, bool confirm, int seconds)
+        {
+            _confirm = confirm;
+            _left = seconds;
+
+            Text = title;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9.5F);
+
+            var lbl = new Label
+            {
+                Text = text,
+                AutoSize = false,
+                ForeColor = Color.FromArgb(40, 40, 48)
+            };
+            Size sz = TextRenderer.MeasureText(text, Font, new Size(484, 0), TextFormatFlags.WordBreak);
+            int h = Math.Max(80, sz.Height + 6);
+            lbl.SetBounds(18, 18, 484, h);
+
+            ClientSize = new Size(520, 18 + h + 60);
+
+            var ok = new Button
+            {
+                Text = confirm ? "立即执行" : "知道了",
+                FlatStyle = FlatStyle.System,
+                DialogResult = DialogResult.OK
+            };
+            ok.SetBounds(520 - 18 - 110, 18 + h + 16, 110, 32);
+            ok.Click += delegate { _timer.Stop(); };
+
+            Controls.Add(lbl);
+            Controls.Add(ok);
+
+            if (confirm)
+            {
+                var cancel = new Button
+                {
+                    Text = "取消",
+                    FlatStyle = FlatStyle.System,
+                    DialogResult = DialogResult.Cancel
+                };
+                cancel.SetBounds(520 - 18 - 110 - 8 - 92, 18 + h + 16, 92, 32);
+                cancel.Click += delegate { _timer.Stop(); };
+                Controls.Add(cancel);
+                AcceptButton = ok;
+                CancelButton = cancel;
+            }
+
+            _count.AutoSize = false;
+            _count.ForeColor = Color.Gray;
+            _count.SetBounds(18, 18 + h + 24, 300, 18);
+            Controls.Add(_count);
+
+            _timer.Interval = 1000;
+            _timer.Tick += delegate
+            {
+                _left--;
+                if (_left <= 0) { _timer.Stop(); Finish(); return; }
+                UpdateCount();
+            };
+            UpdateCount();
+            _timer.Start();
+        }
+
+        void UpdateCount()
+        {
+            _count.Text = _confirm
+                ? "将在 " + _left + " 秒后自动执行，点「取消」可放弃"
+                : _left + " 秒后自动关闭";
+        }
+
+        void Finish()
+        {
+            if (_confirm)
+            {
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+            else Close();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _timer.Stop();
+            base.OnFormClosed(e);
+        }
+    }
+
     static class ModeRunner
     {
         public static string ConfirmText(bool perf)
@@ -2094,6 +2196,111 @@ namespace BrightnessApp
         }
     }
 
+    // 可拖动的亮度条：按住或用鼠标点哪就跳到哪，松手后触发 Committed
+    class LevelSlider : Control
+    {
+        int _value;
+        bool _drag;
+
+        public event EventHandler ValueChanged;
+        public event EventHandler Committed;
+
+        public LevelSlider()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Height = 32;
+            Cursor = Cursors.Hand;
+        }
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int v = Math.Max(0, Math.Min(100, value));
+                if (v == _value) return;
+                _value = v;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        int ValueAt(int x)
+        {
+            int pad = 12;
+            int w = Math.Max(1, Width - pad * 2);
+            int v = (int)Math.Round((x - pad) * 100.0 / w);
+            return Math.Max(0, Math.Min(100, v));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            _drag = true;
+            Value = ValueAt(e.X);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_drag) Value = ValueAt(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!_drag) return;
+            _drag = false;
+            if (Committed != null) Committed(this, EventArgs.Empty);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            int pad = 12;
+            int h = 14;
+            int y = (Height - h) / 2;
+            Rectangle track = new Rectangle(pad, y, Math.Max(1, Width - pad * 2), h);
+
+            using (GraphicsPath path = RoundRect(track, 7))
+            using (var b = new SolidBrush(Color.FromArgb(224, 228, 234)))
+                g.FillPath(b, path);
+
+            int w = (int)Math.Round(track.Width * _value / 100.0);
+            if (w > 0)
+            {
+                Rectangle fill = new Rectangle(track.X, track.Y, Math.Max(h, w), h);
+                using (GraphicsPath path = RoundRect(fill, 7))
+                using (var b = new SolidBrush(Color.FromArgb(58, 128, 218)))
+                    g.FillPath(b, path);
+            }
+
+            int cx = track.X + w;
+            using (var b = new SolidBrush(Color.White))
+            using (var p = new Pen(Color.FromArgb(58, 128, 218), 3f))
+            {
+                g.FillEllipse(b, cx - 11, Height / 2 - 11, 22, 22);
+                g.DrawEllipse(p, cx - 11, Height / 2 - 11, 22, 22);
+            }
+        }
+
+        static GraphicsPath RoundRect(Rectangle r, int radius)
+        {
+            var path = new GraphicsPath();
+            int d = radius * 2;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
     // ── 主窗口 ───────────────────────────────────────────────
     class MainForm : Form
     {
@@ -2102,6 +2309,19 @@ namespace BrightnessApp
         readonly Button _btnApply = new Button();
         readonly ComboBox _target = new ComboBox();
         readonly List<MonitorTarget> _targets = new List<MonitorTarget>();
+
+        // 每块屏一条可拖动的亮度条（数量随显示器增减）
+        class LevelRow
+        {
+            public MonitorTarget Target;
+            public LevelSlider Bar;
+            public Label Cap;
+            public Label Pct;
+        }
+
+        readonly Panel _levelHost = new Panel();
+        readonly List<LevelRow> _levelRows = new List<LevelRow>();
+        bool _barSync;
         readonly CheckBox _chkBoth = new CheckBox();
         readonly CheckBox _chkAuto = new CheckBox();
         readonly ComboBox _logFilter = new ComboBox();
@@ -2478,7 +2698,7 @@ namespace BrightnessApp
                 Padding = new Padding(2, 10, 0, 0)
             };
 
-            _chkBoth.Text = "两块屏一起调";
+            _chkBoth.Text = "所有屏幕一起调";
             _chkBoth.AutoSize = true;
             _chkBoth.Margin = new Padding(4, 0, 20, 0);
             _chkBoth.CheckedChanged += (s, e) =>
@@ -2506,15 +2726,16 @@ namespace BrightnessApp
             opts.Controls.Add(_chkBoth);
             opts.Controls.Add(hint);
 
-            Tip(_chkBoth, "勾选后，滑杆、预设按钮、快捷键会同时调整内置屏和外接屏。\r\n取消勾选时只调整「控制目标」里选中的那一块屏。");
+            Tip(_chkBoth, "勾选后，滑杆、预设按钮、快捷键会同时调整所有已连接的屏幕（内置屏 + 全部外接屏）。\r\n取消勾选时只调整「控制目标」里选中的那一块屏。");
             Tip(hint, "全局快捷键：按住 Ctrl+Alt 再按 ↑ / ↓，可把亮度提高/降低 5%，不用先打开窗口。");
 
             Control top = BuildTopPanel();
-            top.Dock = DockStyle.Top;
-            top.Height = 190;
+            top.Dock = DockStyle.Fill;
 
             page.Controls.Add(opts);
             page.Controls.Add(top);
+            // opts 先停靠（置于 z 顺序末尾），top 再填充剩余区域
+            page.Controls.SetChildIndex(opts, page.Controls.Count - 1);
             return page;
         }
 
@@ -2787,7 +3008,154 @@ namespace BrightnessApp
             gb.Controls.Add(_msg);
             gb.Controls.Add(capTarget);
             gb.Controls.Add(_target);
+
+            // 每块屏一条亮度条，显示器增减时自动重建
+            _levelHost.SetBounds(8, 146, 700, 90);
+            _levelHost.AutoScroll = true;
+            _levelHost.BackColor = Color.White;
+            gb.Controls.Add(_levelHost);
+            gb.Resize += delegate
+            {
+                _levelHost.Width = Math.Max(240, gb.ClientSize.Width - 26);
+                _levelHost.Height = Math.Max(80, gb.ClientSize.Height - 156);
+            };
             return gb;
+        }
+
+        // 按当前检测到的屏幕重建亮度条（内置屏 + 每个外接屏各一条）
+        void RebuildLevelRows()
+        {
+            _levelHost.SuspendLayout();
+            foreach (Control c in _levelHost.Controls) c.Dispose();
+            _levelHost.Controls.Clear();
+            _levelRows.Clear();
+
+            if (_targets.Count == 0)
+            {
+                var none = new Label
+                {
+                    Text = "未检测到可调节的显示器。",
+                    AutoSize = true,
+                    ForeColor = Color.Gray,
+                    Location = new Point(6, 10)
+                };
+                _levelHost.Controls.Add(none);
+                _levelHost.ResumeLayout();
+                return;
+            }
+
+            int y = 2;
+            foreach (MonitorTarget t in _targets)
+            {
+                LevelRow row = new LevelRow();
+                row.Target = t;
+                row.Bar = new LevelSlider();
+                row.Cap = new Label();
+                row.Pct = new Label();
+
+                row.Cap.AutoSize = false;
+                row.Cap.AutoEllipsis = true;
+                row.Cap.SetBounds(6, y + 6, 190, 20);
+                row.Cap.ForeColor = Color.FromArgb(70, 70, 80);
+                row.Cap.Text = ShortTarget(t.Name);
+
+                row.Bar.SetBounds(202, y, 360, 32);
+
+                row.Pct.AutoSize = false;
+                row.Pct.SetBounds(570, y + 6, 60, 20);
+                row.Pct.TextAlign = ContentAlignment.MiddleLeft;
+                row.Pct.Font = new Font(Font.FontFamily, 10F, FontStyle.Bold);
+                row.Pct.ForeColor = Color.FromArgb(30, 30, 40);
+
+                LevelRow cap = row;
+                row.Bar.ValueChanged += delegate
+                {
+                    if (!_barSync) cap.Pct.Text = cap.Bar.Value + "%";
+                };
+                row.Bar.Committed += delegate { ApplyLevelRow(cap.Target, cap.Bar.Value); };
+
+                Tip(row.Bar, t.Internal
+                    ? "拖动可直接调内置屏亮度；松手后约 0.3 秒写入，不用先切「控制目标」。"
+                    : "拖动可直接调 " + ShortTarget(t.Name) + " 的亮度；显示器不支持 DDC 时显示「—」，拖动无效。");
+
+                _levelHost.Controls.Add(row.Cap);
+                _levelHost.Controls.Add(row.Bar);
+                _levelHost.Controls.Add(row.Pct);
+                _levelRows.Add(row);
+
+                y += 44;
+            }
+
+            var note = new Label
+            {
+                Text = "连接或断开显示器后，这里会自动增减对应行；勾选上方「所有屏幕一起调」可一次调全部。",
+                AutoSize = true,
+                ForeColor = Color.Gray,
+                Location = new Point(8, y + 6)
+            };
+            _levelHost.Controls.Add(note);
+
+            _levelHost.AutoScrollMinSize = new Size(0, y + 34);
+            _levelHost.ResumeLayout();
+        }
+
+        // 拖动某一块屏的亮度条后应用：同时让顶部大数字与「控制目标」跟随这块屏
+        void ApplyLevelRow(MonitorTarget t, int v)
+        {
+            if (t == null || _busy || _barSync) return;
+
+            if (!_chkBoth.Checked)
+            {
+                int idx = _targets.IndexOf(t);
+                if (idx >= 0 && _target.SelectedIndex != idx)
+                {
+                    _syncing = true;
+                    try { _target.SelectedIndex = idx; } finally { _syncing = false; }
+                }
+            }
+
+            _syncing = true;
+            try { _track.Value = Clamp(v); } finally { _syncing = false; }
+            _lblBig.Text = Clamp(v) + "%";
+
+            _busy = true;
+            try
+            {
+                bool ok = ApplyOne(t, v);
+                RefreshStatus();
+                LoadLogs();
+                if (ok) Flash("已把 " + t.Name + " 设为 " + v + "%", false);
+            }
+            finally { _busy = false; }
+        }
+
+        // 刷新所有屏幕的亮度条：当前控制目标的读数直接复用，其余逐块读取
+        void RefreshLevelBars(int curVal, MonitorTarget cur)
+        {
+            if (_levelRows.Count != _targets.Count) RebuildLevelRows();
+
+            _barSync = true;
+            try
+            {
+                foreach (LevelRow row in _levelRows)
+                {
+                    int v = -1;
+                    if (row.Target == cur && curVal >= 0) v = curVal;
+                    else { try { v = TargetGet(row.Target); } catch { v = -1; } }
+
+                    row.Cap.Text = ShortTarget(row.Target.Name);
+                    row.Bar.Value = v < 0 ? 0 : Clamp(v);
+                    row.Pct.Text = v < 0 ? "—" : v + "%";
+                }
+            }
+            finally { _barSync = false; }
+        }
+
+        static string ShortTarget(string name)
+        {
+            if (name == null) return "";
+            return name.Replace("（WMI）", "").Replace("（DDC）", "")
+                       .Replace(" (WMI)", "").Replace(" (DDC)", "");
         }
 
         // ── 电源与插电设置 ──────────────────────────────────
@@ -2889,9 +3257,10 @@ namespace BrightnessApp
             PowerToggle self = perf ? _tgPerf : _tgSaver;
             string name = perf ? "释放全部性能" : "超级节能";
 
-            DialogResult ans = MessageBox.Show(this, ModeRunner.ConfirmText(perf), "开启" + name + "？",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1);
-            if (ans != DialogResult.Yes)
+            DialogResult ans;
+            using (var dlg = new AutoDialog("开启" + name + "？", ModeRunner.ConfirmText(perf), true, 2))
+                ans = dlg.ShowDialog(this);
+            if (ans != DialogResult.OK)
             {
                 // 用户取消：把开关静默拨回去，保持与系统实际状态一致
                 _modeSyncing = true;
@@ -2960,8 +3329,10 @@ namespace BrightnessApp
                     LoadLogs();
 
                     if (errs.Count == 0)
-                        MessageBox.Show(this, "已关闭，并还原到打开前的状态。", "已完成",
-                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    {
+                        using (var dlg = new AutoDialog("已完成", "已关闭，并还原到打开前的状态。", false, 3))
+                            dlg.ShowDialog(this);
+                    }
                     else
                     {
                         string bad = "已关闭，部分还原失败：" + string.Join("；", errs.ToArray());
@@ -2990,7 +3361,8 @@ namespace BrightnessApp
             {
                 ShowPowerMsg(perf ? "已释放全部性能：不上限、散热主动、插电节电已关闭。"
                                   : "超级节能已开启：插电和电池都锁定最省电（30% + 被动散热 + 关睿频）。", false);
-                MessageBox.Show(this, ok, "已完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                using (var dlg = new AutoDialog("已完成", ok, false, 3))
+                    dlg.ShowDialog(this);
             }
         }
 
@@ -4813,6 +5185,7 @@ namespace BrightnessApp
                 Set("电池", SysInfo.BatteryText(), false);
                 Set("剩余时间", SysInfo.BatteryRemaining(), false);
                 UpdateCpuMeter();
+                RefreshLevelBars(bright, t);
                 Set("系统版本", SysInfo.OsVersion(), false);
 
                 // WMI 客户端偶尔会短暂失效，导致若干字段取不到值：延迟再取一次

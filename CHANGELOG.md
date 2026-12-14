@@ -2,6 +2,31 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.6.8] - 2026-12-14
+
+### 变更
+- 亮度页按显示器数量自动生成滑条：内置屏 + 每块外接屏各一行，支持三屏及以上，超出高度可滚动。
+- 「两块屏一起调」改为「所有屏幕一起调」，联动时作用于全部已连接屏幕。
+- 亮度页高度随窗口自适应，底部补充说明：显示器增减会自动增减对应行。
+
+## [1.6.7] - 2026-12-14
+
+### 变更
+- 两条亮度条整体加大：高度 20→32、轨道 8→14、圆点 12→22，更容易点中和拖动；整块区域都可以按住拖动。
+
+## [1.6.6] - 2026-12-14
+
+### 变更
+- 亮度页的两条亮度条改为可直接拖动：内置屏、外接屏各自独立调节，拖到哪松手即写入，不用先切「控制目标」。
+- 拖动时顶部大百分比和「控制目标」会自动跟随被拖动的那块屏，读数保持一致。
+
+## [1.6.5] - 2026-12-14
+
+### 变更
+- 一键模式确认框改为倒计时：2 秒后自动执行，点「取消」可放弃。
+- 执行完成的提示框 3 秒后自动关闭（还原成功的提示同样处理）。
+- 亮度页新增两条进度条：内置屏、外接屏各自的当前亮度，百分比同步显示。
+
 ## [1.6.4] - 2026-12-10
 
 ### 变更
@@ -190,6 +215,10 @@
 - `build.bat` 一键编译 GUI 与 CLI 两个版本。
 - 脱敏处理：移除本机用户名、机器名、显示器型号与私有路径，提供脱敏日志示例。
 
+[1.6.8]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.8
+[1.6.7]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.7
+[1.6.6]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.6
+[1.6.5]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.5
 [1.6.4]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.4
 [1.6.3]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.3
 [1.6.2]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.2
