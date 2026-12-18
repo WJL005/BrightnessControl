@@ -16,7 +16,7 @@ namespace BrightnessApp
 {
     static class Program
     {
-        public const string Version = "1.6.8";
+        public const string Version = "1.7.0";
         public const string AppName = "屏亮管家";
 
         [STAThread]
@@ -2196,6 +2196,224 @@ namespace BrightnessApp
         }
     }
 
+    // ── 组合键：文本解析 / 显示 / 由按下的键生成 ────────────────
+    class HotKeyDef
+    {
+        public const uint MOD_ALT = 0x0001;
+        public const uint MOD_CTRL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_WIN = 0x0008;
+
+        public readonly uint Mods;
+        public readonly uint Vk;
+
+        public HotKeyDef(uint mods, uint vk) { Mods = mods; Vk = vk; }
+
+        static readonly Dictionary<int, string> Names = new Dictionary<int, string>();
+        static readonly Dictionary<string, int> Codes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        static void Add(int vk, string name)
+        {
+            Names[vk] = name;
+            Codes[name] = vk;
+        }
+
+        static HotKeyDef()
+        {
+            Add(0x08, "Backspace"); Add(0x09, "Tab"); Add(0x0D, "Enter"); Add(0x1B, "Esc");
+            Add(0x20, "Space"); Add(0x21, "PageUp"); Add(0x22, "PageDown"); Add(0x23, "End");
+            Add(0x24, "Home"); Add(0x25, "Left"); Add(0x26, "Up"); Add(0x27, "Right");
+            Add(0x28, "Down"); Add(0x2D, "Insert"); Add(0x2E, "Delete");
+            for (int i = 0; i <= 9; i++) Add(0x30 + i, ((char)('0' + i)).ToString());
+            for (int i = 0; i < 26; i++) Add(0x41 + i, ((char)('A' + i)).ToString());
+            for (int i = 1; i <= 24; i++) Add(0x6F + i, "F" + i);
+            for (int i = 0; i <= 9; i++) Add(0x60 + i, "Num" + i);
+            Add(0x6A, "NumMul"); Add(0x6B, "NumAdd"); Add(0x6D, "NumSub");
+            Add(0x6E, "NumDot"); Add(0x6F, "NumDiv");
+            Add(0xBA, ";"); Add(0xBB, "="); Add(0xBC, ","); Add(0xBD, "-"); Add(0xBE, ".");
+            Add(0xBF, "/"); Add(0xC0, "`"); Add(0xDB, "["); Add(0xDC, "\\");
+            Add(0xDD, "]"); Add(0xDE, "'");
+        }
+
+        // 只保留 Ctrl / Alt / Shift / Win 四个修饰键的说明文字
+        public static string ModsOnly(uint mods)
+        {
+            var sb = new StringBuilder();
+            if ((mods & MOD_CTRL) != 0) sb.Append("Ctrl+");
+            if ((mods & MOD_ALT) != 0) sb.Append("Alt+");
+            if ((mods & MOD_SHIFT) != 0) sb.Append("Shift+");
+            if ((mods & MOD_WIN) != 0) sb.Append("Win+");
+            return sb.ToString();
+        }
+
+        public string ToText()
+        {
+            string name;
+            if (!Names.TryGetValue((int)Vk, out name)) name = "VK" + Vk.ToString("X2");
+            return ModsOnly(Mods) + name;
+        }
+
+        public static HotKeyDef Parse(string text)
+        {
+            if (text == null) return null;
+            text = text.Trim();
+            if (text.Length == 0 || text == "未设置") return null;
+
+            uint mods = 0;
+            string keyName = null;
+            foreach (string raw in text.Split('+'))
+            {
+                string p = raw.Trim();
+                if (p.Length == 0) continue;
+                if (string.Equals(p, "Ctrl", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Control", StringComparison.OrdinalIgnoreCase)) mods |= MOD_CTRL;
+                else if (string.Equals(p, "Alt", StringComparison.OrdinalIgnoreCase)) mods |= MOD_ALT;
+                else if (string.Equals(p, "Shift", StringComparison.OrdinalIgnoreCase)) mods |= MOD_SHIFT;
+                else if (string.Equals(p, "Win", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Windows", StringComparison.OrdinalIgnoreCase)) mods |= MOD_WIN;
+                else keyName = p;
+            }
+            if (mods == 0 || keyName == null) return null;
+
+            int vk;
+            if (!Codes.TryGetValue(keyName, out vk))
+            {
+                if (keyName.Length != 1) return null;
+                char c = char.ToUpperInvariant(keyName[0]);
+                if (c < '0' || (c > '9' && c < 'A') || c > 'Z') return null;
+                vk = c;
+            }
+            return new HotKeyDef(mods, (uint)vk);
+        }
+
+        // 由窗体 KeyDown 的 KeyData 生成；只有修饰键、没有修饰键、或特殊键一律返回 null
+        public static HotKeyDef FromKeyData(Keys kd)
+        {
+            uint mods = 0;
+            if ((kd & Keys.Control) != 0) mods |= MOD_CTRL;
+            if ((kd & Keys.Alt) != 0) mods |= MOD_ALT;
+            if ((kd & Keys.Shift) != 0) mods |= MOD_SHIFT;
+
+            Keys k = kd & Keys.KeyCode;
+            if (k == Keys.None || k == Keys.ControlKey || k == Keys.Menu || k == Keys.ShiftKey
+                || k == Keys.LWin || k == Keys.RWin) return null;
+            if (mods == 0) return null;
+            return new HotKeyDef(mods, (uint)k);
+        }
+    }
+
+    // 快捷键录制窗：按下什么组合就记什么，Esc 取消，Delete 清除
+    class HotkeyDialog : Form
+    {
+        HotKeyDef _result;
+        readonly Label _preview;
+        readonly Label _warn;
+
+        public HotKeyDef Result { get { return _result; } }
+
+        public HotkeyDialog(string title, HotKeyDef current)
+        {
+            _result = current;
+
+            Text = title;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9.5F);
+            ClientSize = new Size(420, 208);
+
+            var cap = new Label
+            {
+                Text = "请直接按下要使用的组合键（Esc 取消，Delete 清除）",
+                AutoSize = false,
+                ForeColor = Color.FromArgb(70, 74, 84)
+            };
+            cap.SetBounds(18, 16, 384, 20);
+
+            _preview = new Label
+            {
+                Text = current == null ? "未设置" : current.ToText(),
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(248, 250, 254),
+                ForeColor = Color.FromArgb(24, 90, 160),
+                Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold)
+            };
+            _preview.SetBounds(18, 44, 384, 56);
+
+            _warn = new Label
+            {
+                Text = "至少要包含 Ctrl / Alt / Shift / Win 之一",
+                AutoSize = false,
+                ForeColor = Color.Gray
+            };
+            _warn.SetBounds(18, 106, 384, 20);
+
+            var ok = new Button
+            {
+                Text = "保存",
+                FlatStyle = FlatStyle.System,
+                DialogResult = DialogResult.OK
+            };
+            ok.SetBounds(420 - 18 - 96, 148, 96, 32);
+
+            var cancel = new Button
+            {
+                Text = "取消",
+                FlatStyle = FlatStyle.System,
+                DialogResult = DialogResult.Cancel
+            };
+            cancel.SetBounds(420 - 18 - 96 - 8 - 84, 148, 84, 32);
+
+            Controls.Add(cap);
+            Controls.Add(_preview);
+            Controls.Add(_warn);
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; return; }
+            if (e.KeyCode == Keys.Delete || e.KeyCode == Keys.Back)
+            {
+                _result = null;
+                _preview.Text = "未设置";
+                _warn.Text = "已清除：保存后这个动作用快捷键不再触发";
+                return;
+            }
+
+            HotKeyDef d = HotKeyDef.FromKeyData(e.KeyData);
+            if (d == null)
+            {
+                // 只按了修饰键：先把当前按住的部分显示出来，提示还差一个普通键
+                uint mods = 0;
+                if (e.Control) mods |= HotKeyDef.MOD_CTRL;
+                if (e.Alt) mods |= HotKeyDef.MOD_ALT;
+                if (e.Shift) mods |= HotKeyDef.MOD_SHIFT;
+                _preview.Text = HotKeyDef.ModsOnly(mods) + "…";
+                _warn.Text = mods == 0
+                    ? "至少要包含 Ctrl / Alt / Shift / Win 之一"
+                    : "再按一个字母、数字或功能键";
+                return;
+            }
+            _result = d;
+            _preview.Text = d.ToText();
+            _warn.Text = "按「保存」生效；按 Delete 可清除";
+            base.OnKeyDown(e);
+        }
+    }
+
     // 可拖动的亮度条：按住或用鼠标点哪就跳到哪，松手后触发 Committed
     class LevelSlider : Control
     {
@@ -2348,6 +2566,17 @@ namespace BrightnessApp
         readonly PowerToggle _tgPerf = new PowerToggle();
         readonly PowerToggle _tgSaver = new PowerToggle();
         bool _modeSyncing;
+        bool _modeRunning;
+
+        // 4 个模式快捷键：性能开 / 性能关 / 节能开 / 节能关（可在设置页改）
+        static readonly string[] HkKeys = new string[] { "hk.perf.on", "hk.perf.off", "hk.saver.on", "hk.saver.off" };
+        static readonly string[] HkDefaults = new string[] { "Ctrl+Alt+1", "Ctrl+Alt+2", "Ctrl+Alt+3", "Ctrl+Alt+4" };
+        static readonly string[] HkTitles = new string[]
+        {
+            "释放全部性能 · 开启", "释放全部性能 · 关闭", "超级节能 · 开启", "超级节能 · 关闭"
+        };
+        const int HK_MODE_BASE = 11;
+        readonly TextBox[] _hkBox = new TextBox[4];
         readonly Label _lblPowerState = new Label();
         readonly Label _lblPowerMsg = new Label();
         readonly CheckBox _chkLock = new CheckBox();
@@ -2385,6 +2614,13 @@ namespace BrightnessApp
         Timer _poll;
         Timer _retry;
         Timer _flash;
+        Timer _devTimer;
+        bool _devPending;
+        int _screenCount = -1;
+
+        // 顶部全局条：整体刷新硬件
+        Label _lblHw;
+        Button _btnHwRefresh;
 
         bool _syncing;
         bool _busy;
@@ -2428,10 +2664,22 @@ namespace BrightnessApp
             _flash = new Timer { Interval = 2200 };
             _flash.Tick += (s, e) => { _flash.Stop(); if (!_msgSticky) _msg.Text = ""; };
 
+            // 插拔显示器的系统通知会连着来好几条，等冷静 1.5 秒再扫描一次硬件
+            _devTimer = new Timer { Interval = 1500 };
+            _devTimer.Tick += (s, e) =>
+            {
+                _devTimer.Stop();
+                if (!_devPending) return;
+                _devPending = false;
+                RefreshHardware(true, "设备变化");
+            };
+
             Shown += (s, e) =>
             {
                 FitToScreen();
                 ReloadTargets();
+                _screenCount = SafeScreenCount();
+                UpdateHwLabel();
                 SyncFromTarget();
                 RefreshStatus();
                 RefreshPowerUi();
@@ -2581,6 +2829,7 @@ namespace BrightnessApp
             }
 
             Controls.Add(_pageHost);
+            Controls.Add(BuildTopBar());
             Controls.Add(BuildSidebar());
             ShowPage(0);
 
@@ -2669,6 +2918,119 @@ namespace BrightnessApp
             return side;
         }
 
+        // 顶部全局条：任何页面都能看到，用来重新扫描硬件（插拔显示器后没识别到时点它）
+        Control BuildTopBar()
+        {
+            var bar = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.FromArgb(244, 247, 252) };
+            bar.Paint += (s, e) =>
+            {
+                using (var p = new Pen(Color.FromArgb(224, 230, 240)))
+                    e.Graphics.DrawLine(p, 0, bar.ClientSize.Height - 1, bar.ClientSize.Width, bar.ClientSize.Height - 1);
+            };
+
+            _lblHw = new Label
+            {
+                Text = "插拔显示器后没识别到？点右侧「整体刷新硬件」重新扫描",
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Color.Gray
+            };
+            _lblHw.SetBounds(16, 0, 480, 44);
+
+            _btnHwRefresh = MakeButton("整体刷新硬件", 124, (s, e) => RefreshHardware(false, "手动"));
+            _btnHwRefresh.Size = new Size(124, 28);
+            Tip(_btnHwRefresh, "重新扫描当前所有显示器：\r\n• 新插入的显示器会被识别出来，并自动切换为当前调节目标\r\n• 拔掉的显示器会从列表里自动去掉\r\n• 同时刷新屏幕信息、亮度、电源方案和日志\r\n\r\n程序也会在系统报告显示器插拔时自动刷新一次，这里只是手动兜底。");
+
+            bar.Controls.Add(_lblHw);
+            bar.Controls.Add(_btnHwRefresh);
+            bar.Resize += (s, e) =>
+            {
+                _btnHwRefresh.Left = bar.ClientSize.Width - _btnHwRefresh.Width - 16;
+                _btnHwRefresh.Top = (bar.ClientSize.Height - _btnHwRefresh.Height) / 2;
+                _lblHw.Width = Math.Max(120, _btnHwRefresh.Left - 16 - 12);
+            };
+            return bar;
+        }
+
+        static int SafeScreenCount()
+        {
+            try { return Screen.AllScreens.Length; }
+            catch { return 0; }
+        }
+
+        // 重新扫描硬件：auto=true 表示由系统插拔通知触发（此时不打扰用户，只做必要提示）
+        void RefreshHardware(bool auto, string reason)
+        {
+            if (_busy || _modeRunning)
+            {
+                if (!auto) Flash("正在执行其他操作，请稍候再刷新硬件。", true);
+                return;
+            }
+
+            var before = new List<string>();
+            foreach (MonitorTarget t in _targets) before.Add(t.Name);
+
+            Cursor prev = Cursor;
+            if (_btnHwRefresh != null) _btnHwRefresh.Enabled = false;
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                ReloadTargets(true);      // followNew：新出现的显示器自动成为当前目标
+            }
+            finally
+            {
+                Cursor = prev;
+                if (_btnHwRefresh != null) _btnHwRefresh.Enabled = true;
+            }
+
+            var added = new List<string>();
+            foreach (MonitorTarget t in _targets)
+                if (!before.Contains(t.Name)) added.Add(t.Name);
+
+            int ext = 0;
+            foreach (MonitorTarget t in _targets) if (!t.Internal) ext++;
+
+            _screenCount = SafeScreenCount();
+
+            try
+            {
+                LogStore.Write("CONFIG", "hw-refresh(" + reason + "): targets=" + _targets.Count
+                    + " ext=" + ext + " added=" + (added.Count == 0 ? "-" : string.Join(",", added.ToArray())));
+            }
+            catch { }
+
+            _retryLeft = 3;
+            UpdateHwLabel();
+            SyncFromTarget();
+            RefreshStatus();
+            LoadLogs();
+
+            if (added.Count > 0)
+            {
+                MonitorTarget cur = CurrentTarget();
+                string name = cur != null ? cur.Name : added[0];
+                Flash("检测到显示器变化：已切换到 " + name + "。", false);
+            }
+            else if (!auto)
+            {
+                Flash("已重新扫描：内置屏 + 外接 " + ext + " 台" + (ext > 0 ? "" : "（未检测到外接屏）") + "。", false);
+            }
+            else if (ext == 0)
+            {
+                Flash("显示器已断开，当前只剩内置屏。", false);
+            }
+        }
+
+        void UpdateHwLabel()
+        {
+            if (_lblHw == null) return;
+            int ext = 0;
+            foreach (MonitorTarget t in _targets) if (!t.Internal) ext++;
+            _lblHw.Text = "已识别 " + _targets.Count + " 个显示目标（内置屏 1 + 外接 " + ext + "）· "
+                + DateTime.Now.ToString("HH:mm:ss") + " 扫描";
+            _lblHw.ForeColor = Color.FromArgb(60, 64, 74);
+        }
+
         void ShowPage(int index)
         {
             if (_pages == null || index < 0 || index >= _pages.Length) return;
@@ -2742,7 +3104,9 @@ namespace BrightnessApp
         // 设置页：开机自启、快捷键与托盘说明
         Control BuildSettingsPage()
         {
-            var gb = new GroupBox { Text = "程序设置", Dock = DockStyle.Fill, Padding = new Padding(14) };
+            var host = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
+            var gb = new GroupBox { Text = "程序设置", Padding = new Padding(14) };
+            gb.SetBounds(0, 0, 700, 240);
 
             _chkAuto.Text = "开机自启";
             _chkAuto.AutoSize = false;
@@ -2773,7 +3137,7 @@ namespace BrightnessApp
 
             var l1 = new Label
             {
-                Text = "快捷键：Ctrl + Alt + ↑ / ↓ 微调 5%",
+                Text = "亮度快捷键：Ctrl + Alt + ↑ / ↓ 微调 5%；模式开关快捷键见下方",
                 AutoSize = false,
                 ForeColor = Color.FromArgb(70, 74, 84)
             };
@@ -2822,7 +3186,145 @@ namespace BrightnessApp
             gb.Controls.Add(cap);
             gb.Controls.Add(btnPower);
             gb.Controls.Add(btnDisp);
+
+            var gbHot = BuildHotkeyPanel();
+            gbHot.SetBounds(0, 250, 700, 248);
+
+            host.Controls.Add(gb);
+            host.Controls.Add(gbHot);
+            host.Resize += (s, e) =>
+            {
+                int w = Math.Max(560, host.ClientSize.Width);
+                gb.Width = w;
+                gbHot.Width = w;
+            };
+            return host;
+        }
+
+        // 设置页下半部分：4 个模式快捷键（两个开关各自的 开 / 关）
+        Control BuildHotkeyPanel()
+        {
+            var gb = new GroupBox { Text = "模式快捷键（全局生效，窗口在后台时也能用）", Padding = new Padding(14) };
+
+            var hint = new Label
+            {
+                Text = "点「设置」后直接按下组合键，保存后立即生效；Esc 取消，Delete 清除。至少要含 Ctrl / Alt / Shift 之一。",
+                AutoSize = false,
+                ForeColor = Color.Gray
+            };
+            hint.SetBounds(14, 22, 640, 20);
+            gb.Controls.Add(hint);
+
+            for (int i = 0; i < 4; i++)
+            {
+                int y = 48 + i * 34;
+
+                var cap = new Label
+                {
+                    Text = HkTitles[i],
+                    AutoSize = false,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    ForeColor = Color.FromArgb(60, 64, 74)
+                };
+                cap.SetBounds(14, y, 166, 24);
+                gb.Controls.Add(cap);
+
+                var box = new TextBox
+                {
+                    ReadOnly = true,
+                    TextAlign = HorizontalAlignment.Center,
+                    BackColor = Color.White,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+                box.SetBounds(184, y + 1, 176, 24);
+                gb.Controls.Add(box);
+                _hkBox[i] = box;
+
+                int slot = i;
+                var btnSet = MakeButton("设置", 68, (s, e) => EditHotkey(slot));
+                btnSet.SetBounds(370, y - 1, 68, 26);
+                gb.Controls.Add(btnSet);
+
+                var btnClr = MakeButton("清除", 62, (s, e) => ClearHotkey(slot));
+                btnClr.SetBounds(446, y - 1, 62, 26);
+                gb.Controls.Add(btnClr);
+
+                Tip(box, "「" + HkTitles[i] + "」当前使用的组合键。红底表示该组合被其他程序占用，注册失败。");
+                Tip(btnSet, "点一下再按下组合键即可修改「" + HkTitles[i] + "」的快捷键。");
+            }
+
+            var btnReset = MakeButton("恢复默认快捷键", 132, (s, e) =>
+            {
+                for (int i = 0; i < 4; i++) UiFile.Set(HkKeys[i], HkDefaults[i]);
+                RegisterModeHotkeys();
+                LogStore.Write("CONFIG", "hotkey-reset: 已恢复默认 Ctrl+Alt+1~4");
+                Flash("已恢复默认：Ctrl+Alt+1 性能开、2 性能关、3 节能开、4 节能关。", false);
+            });
+            btnReset.SetBounds(14, 48 + 4 * 34 + 6, 132, 28);
+            gb.Controls.Add(btnReset);
+
+            var note = new Label
+            {
+                Text = "按下快捷键会跳过确认框直接执行（键盘按下本身就是确认）。",
+                AutoSize = false,
+                ForeColor = Color.Gray
+            };
+            note.SetBounds(158, 48 + 4 * 34 + 10, 460, 20);
+            gb.Controls.Add(note);
+
+            RefreshHotkeyBoxes();
             return gb;
+        }
+
+        // 把保存的组合键填回设置页，并按注册结果标红
+        void RefreshHotkeyBoxes()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                TextBox box = _hkBox[i];
+                if (box == null) continue;
+                HotKeyDef d = HotKeyDef.Parse(UiFile.Get(HkKeys[i], HkDefaults[i]));
+                ShowHotkeyState(i, d, -1);
+            }
+        }
+
+        // state：1=注册成功，0=注册失败，-1=未知（界面还没建好句柄）
+        void ShowHotkeyState(int slot, HotKeyDef d, int state)
+        {
+            TextBox box = _hkBox[slot];
+            if (box == null) return;
+            box.Text = d == null ? "未设置" : d.ToText();
+            box.ForeColor = d == null ? Color.Gray : Color.FromArgb(32, 32, 40);
+            if (state == 0)
+            {
+                box.BackColor = Color.FromArgb(255, 232, 232);
+                box.ForeColor = Color.Firebrick;
+            }
+            else box.BackColor = Color.White;
+        }
+
+        void EditHotkey(int slot)
+        {
+            HotKeyDef cur = HotKeyDef.Parse(UiFile.Get(HkKeys[slot], HkDefaults[slot]));
+            using (var dlg = new HotkeyDialog("设置快捷键 — " + HkTitles[slot], cur))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                string text = dlg.Result == null ? "" : dlg.Result.ToText();
+                UiFile.Set(HkKeys[slot], text);
+                LogStore.Write("CONFIG", "hotkey-set: " + HkTitles[slot] + " = " + (text.Length == 0 ? "(清除)" : text));
+                RegisterModeHotkeys();
+                Flash(text.Length == 0
+                    ? "已清除「" + HkTitles[slot] + "」的快捷键。"
+                    : "「" + HkTitles[slot] + "」已设为 " + text + "。", false);
+            }
+        }
+
+        void ClearHotkey(int slot)
+        {
+            UiFile.Set(HkKeys[slot], "");
+            RegisterModeHotkeys();
+            LogStore.Write("CONFIG", "hotkey-clear: " + HkTitles[slot]);
+            Flash("已清除「" + HkTitles[slot] + "」的快捷键。", false);
         }
 
         // 快速设置：一键模式（顶部）+ 系统状态（下方），由原「一键模式」「状态」两页合并
@@ -2839,13 +3341,14 @@ namespace BrightnessApp
                 Text = "两个开关互斥，开一个会自动关掉另一个；关闭时还原到打开前的状态。\r\n"
                      + "释放全部性能：处理器 100%、散热主动、关闭插电节电。\r\n"
                      + "超级节能：处理器限 30%、散热被动、关闭睿频，插电和电池都锁最省电。\r\n"
-                     + "点击后大约需要 10 秒生效，期间会弹出进度窗并显示倒计时，请勿重复点击。",
+                     + "点击后大约需要 10 秒生效，期间会弹出进度窗并显示倒计时，请勿重复点击。\r\n"
+                     + "快捷键（全局、跳过确认框，可在设置页修改）：Ctrl+Alt+1 性能开、2 性能关、3 节能开、4 节能关。",
                 ForeColor = Color.Gray,
                 AutoSize = false,
                 TextAlign = ContentAlignment.TopLeft,
                 Padding = new Padding(2, 0, 0, 0),
                 Dock = DockStyle.Top,
-                Height = 68
+                Height = 86
             };
             Tip(tip, "散热主动 / 被动：Windows 的散热策略。主动＝优先提高风扇转速再降频；被动＝尽量不加速风扇，先降频。\r\n睿频（Turbo Boost）：CPU 在功耗和温度允许时自动超出标称频率运行，关闭后峰值性能下降，但更省电、更凉。");
             page.Controls.Add(tip);
@@ -2867,17 +3370,11 @@ namespace BrightnessApp
             };
             var bVbOff = MakeButton("关闭 Vari-Bright（释放性能）", 208, (s, e) => RunFix("-Target VariBright -Apply"));
             var bVbOn = MakeButton("恢复 Vari-Bright（开启节能）", 208, (s, e) => RunFix("-Target VariBright -Restore -Apply"));
-            var bRefresh = MakeButton("刷新全部", 96, (s, e) =>
-            {
-                _retryLeft = 3;
-                ReloadTargets();
-                SyncFromTarget();
-                RefreshStatus();
-                LoadLogs();
-            });
+            var bRefresh = MakeButton("刷新全部", 96, (s, e) => RefreshHardware(false, "刷新全部"));
+
             var bReport = MakeButton("导出诊断报告", 120, (s, e) => ExportReport());
 
-            Tip(bRefresh, "重新读取屏幕、亮度、电源方案、CPU 频率/占用等信息，并刷新日志列表。");
+            Tip(bRefresh, "重新读取屏幕、亮度、电源方案、CPU 频率/占用等信息，并刷新日志列表。\r\n插拔过显示器的话，会一并重新扫描并切到新屏幕（与顶部「整体刷新硬件」相同）。");
             Tip(bReport, "把当前系统状态和最近操作记录导出成 txt 并自动打开，便于排查问题。\r\n报告里不含计算机名和用户名。");
             Tip(bVbOff, "关闭 Vari-Bright，释放性能：把等级设为 0，不再自动压暗画面。\r\n画面更亮、更准，对比度更好，适合看图、看视频、做设计；代价是耗电略增。\r\n\r\n修改需要管理员权限，程序会先备份原值，可用「恢复 Vari-Bright（开启节能）」还原。");
             Tip(bVbOn, "恢复 Vari-Bright，开启节能：把等级恢复到修改前（通常是出厂默认的开启状态）。\r\n系统会按功耗和画面内容自动降低背光电流、压低对比度，更省电；副作用是画面偏灰、偏暗、色彩变淡。");
@@ -3247,32 +3744,45 @@ namespace BrightnessApp
         void OnModeToggled(PowerToggle src, bool perf)
         {
             if (_modeSyncing) return;
-            if (src.Checked) BeginSetMode(perf);
+            if (_modeRunning)
+            {
+                // 上一个模式还在执行：把开关静默拨回去，保持与系统实际状态一致
+                _modeSyncing = true;
+                try { src.SetCheckedSilent(!src.Checked); }
+                finally { _modeSyncing = false; }
+                Flash("正在执行上一个操作，请等它完成。", true);
+                return;
+            }
+            if (src.Checked) BeginSetMode(perf, true);
             else BeginRestoreMode();
         }
 
-        // 打开某个模式：先提示约 10 秒的等待，再后台执行并显示进度，完成后弹窗告知结果
-        void BeginSetMode(bool perf)
+        // 打开某个模式：confirm=true 先弹 2 秒倒计时确认（点击），false 直接执行（快捷键）
+        void BeginSetMode(bool perf, bool confirm)
         {
             PowerToggle self = perf ? _tgPerf : _tgSaver;
             string name = perf ? "释放全部性能" : "超级节能";
 
-            DialogResult ans;
-            using (var dlg = new AutoDialog("开启" + name + "？", ModeRunner.ConfirmText(perf), true, 2))
-                ans = dlg.ShowDialog(this);
-            if (ans != DialogResult.OK)
+            if (confirm)
             {
-                // 用户取消：把开关静默拨回去，保持与系统实际状态一致
-                _modeSyncing = true;
-                try { self.SetCheckedSilent(false); }
-                finally { _modeSyncing = false; }
-                try { LogStore.Write("CONFIG", "mode-cancel: 用户取消「" + name + "」"); } catch { }
-                return;
+                DialogResult ans;
+                using (var dlg = new AutoDialog("开启" + name + "？", ModeRunner.ConfirmText(perf), true, 2))
+                    ans = dlg.ShowDialog(this);
+                if (ans != DialogResult.OK)
+                {
+                    // 用户取消：把开关静默拨回去，保持与系统实际状态一致
+                    _modeSyncing = true;
+                    try { self.SetCheckedSilent(false); }
+                    finally { _modeSyncing = false; }
+                    try { LogStore.Write("CONFIG", "mode-cancel: 用户取消「" + name + "」"); } catch { }
+                    return;
+                }
             }
 
             bool fromOther = perf ? _tgSaver.Checked : _tgPerf.Checked;
             int steps = (perf ? 7 : 11) + (fromOther ? 5 : 0);
 
+            _modeRunning = true;
             ModeRunner.Run(this, perf ? "正在释放全部性能" : "正在开启超级节能", steps,
                 delegate(List<string> errs, Action<string> step)
                 {
@@ -3286,6 +3796,7 @@ namespace BrightnessApp
                 },
                 delegate(List<string> errs)
                 {
+                    _modeRunning = false;
                     _powerState = PowerCtl.Read();
                     UiFile.Set("mode", perf ? "perf" : "saver");
                     RefreshPowerUi();
@@ -3314,10 +3825,12 @@ namespace BrightnessApp
                 return;
             }
 
+            _modeRunning = true;
             ModeRunner.Run(this, "正在还原到打开前的状态", 6,
                 delegate(List<string> errs, Action<string> step) { RestoreModeWork(errs, step, false); },
                 delegate(List<string> errs)
                 {
+                    _modeRunning = false;
                     _tgPerf.SetCheckedSilent(false);
                     _tgSaver.SetCheckedSilent(false);
                     UiFile.Set("mode", "");
@@ -4756,11 +5269,15 @@ namespace BrightnessApp
         }
 
         // ── 行为 ─────────────────────────────────────────────
-        void ReloadTargets()
+        // followNew=true：扫描到新出现的显示器时，直接把它设为当前调节目标
+        void ReloadTargets(bool followNew = false)
         {
             string keep = "";
             MonitorTarget old = _target.SelectedItem as MonitorTarget;
             if (old != null) keep = old.Name;
+
+            var before = new List<string>();
+            foreach (MonitorTarget x in _targets) before.Add(x.Name);
 
             _syncing = true;
             try
@@ -4780,12 +5297,7 @@ namespace BrightnessApp
                 _target.Items.Clear();
                 foreach (MonitorTarget t in _targets) _target.Items.Add(t);
 
-                int sel = 0;
-                if (keep.Length > 0)
-                {
-                    for (int i = 0; i < _targets.Count; i++)
-                        if (_targets[i].Name == keep) { sel = i; break; }
-                }
+                int sel = PickTargetIndex(_targets, before, keep, followNew);
                 if (_target.Items.Count > 0) _target.SelectedIndex = sel;
 
                 _extKnown = -1;
@@ -4802,6 +5314,27 @@ namespace BrightnessApp
         MonitorTarget CurrentTarget()
         {
             return _target.SelectedItem as MonitorTarget;
+        }
+
+        // 重新扫描后该选中哪一行：followNew 时优先最新出现的显示器，否则沿用原来的名字，兜底第 0 行
+        static int PickTargetIndex(List<MonitorTarget> targets, List<string> before, string keep, bool followNew)
+        {
+            if (targets == null || targets.Count == 0) return 0;
+
+            if (followNew)
+            {
+                int newest = -1;
+                for (int i = 0; i < targets.Count; i++)
+                    if (!before.Contains(targets[i].Name)) newest = i;
+                if (newest >= 0) return newest;
+            }
+
+            if (!string.IsNullOrEmpty(keep))
+            {
+                for (int i = 0; i < targets.Count; i++)
+                    if (targets[i].Name == keep) return i;
+            }
+            return 0;
         }
 
         int TargetGet(MonitorTarget t)
@@ -4985,6 +5518,7 @@ namespace BrightnessApp
                 RegisterHotKey(Handle, HK_DOWN, MOD_CONTROL | MOD_ALT, 0x28);
             }
             catch { }
+            RegisterModeHotkeys();
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
@@ -4993,18 +5527,126 @@ namespace BrightnessApp
             {
                 UnregisterHotKey(Handle, HK_UP);
                 UnregisterHotKey(Handle, HK_DOWN);
+                for (int i = 0; i < 4; i++) UnregisterHotKey(Handle, HK_MODE_BASE + i);
             }
             catch { }
             base.OnHandleDestroyed(e);
         }
 
+        // 注册 / 重注册 4 个模式快捷键；被其他程序占用时把输入框标红，不阻塞其它功能
+        void RegisterModeHotkeys()
+        {
+            if (!IsHandleCreated) return;
+            for (int i = 0; i < 4; i++)
+            {
+                try { UnregisterHotKey(Handle, HK_MODE_BASE + i); } catch { }
+            }
+            int okCount = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                HotKeyDef d = HotKeyDef.Parse(UiFile.Get(HkKeys[i], HkDefaults[i]));
+                bool ok = false;
+                if (d != null)
+                {
+                    try { ok = RegisterHotKey(Handle, HK_MODE_BASE + i, d.Mods, d.Vk); }
+                    catch { ok = false; }
+                }
+                if (ok) okCount++;
+                else if (d != null)
+                    try { LogStore.Write("WARN", "hotkey-fail: " + HkTitles[i] + " = " + d.ToText()); } catch { }
+                ShowHotkeyState(i, d, ok ? 1 : 0);
+            }
+            try { LogStore.Write("CONFIG", "hotkey-register: " + okCount + "/4 已生效"); } catch { }
+        }
+
+        // 快捷键触发：跳过确认框直接执行（按键盘本身就是确认动作）
+        void HotkeyMode(int slot)
+        {
+            bool perf = slot < 2;
+            bool on = slot == 0 || slot == 2;
+            string name = perf ? "释放全部性能" : "超级节能";
+            PowerToggle self = perf ? _tgPerf : _tgSaver;
+
+            try { LogStore.Write("CONFIG", "hotkey: " + HkTitles[slot]); } catch { }
+
+            if (_modeRunning)
+            {
+                Flash("正在执行上一个操作，请等它完成再按快捷键。", true);
+                return;
+            }
+
+            if (on)
+            {
+                if (self.Checked)
+                {
+                    Flash("「" + name + "」已经是开启状态，没有重复执行。", false);
+                    return;
+                }
+                _modeSyncing = true;
+                try { self.SetCheckedSilent(true); }
+                finally { _modeSyncing = false; }
+                PopForwardForMode();
+                BeginSetMode(perf, false);
+            }
+            else
+            {
+                if (!self.Checked)
+                {
+                    Flash("「" + name + "」当前是关闭状态，不用再关。", false);
+                    return;
+                }
+                _modeSyncing = true;
+                try { _tgPerf.SetCheckedSilent(false); _tgSaver.SetCheckedSilent(false); }
+                finally { _modeSyncing = false; }
+                PopForwardForMode();
+                BeginRestoreMode();
+            }
+        }
+
+        // 快捷键可能在窗口最小化 / 藏在托盘时按下，先把窗口叫回来，免得进度窗看不见
+        void PopForwardForMode()
+        {
+            try
+            {
+                if (!Visible) RestoreFromTray();
+                else if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            }
+            catch { }
+        }
+
         protected override void WndProc(ref Message m)
         {
+            const int WM_DEVICECHANGE = 0x0219;
+            if (m.Msg == WM_DEVICECHANGE)
+            {
+                int wp = m.WParam.ToInt32();
+                bool watch = false;
+                if (wp == 0x8000 || wp == 0x8004) watch = true;   // DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE
+                else if (wp == 0x0007)                             // DBT_DEVNODES_CHANGED：只在显示器数量变了才扫
+                {
+                    int now = SafeScreenCount();
+                    if (now != _screenCount) { _screenCount = now; watch = true; }
+                }
+                if (watch && _devTimer != null)
+                {
+                    _devPending = true;
+                    _devTimer.Stop();
+                    _devTimer.Start();
+                }
+            }
             if (m.Msg == 0x0312)
             {
                 int id = m.WParam.ToInt32();
                 if (id == HK_UP) { Nudge(5); return; }
                 if (id == HK_DOWN) { Nudge(-5); return; }
+                if (id >= HK_MODE_BASE && id < HK_MODE_BASE + 4)
+                {
+                    int slot = id - HK_MODE_BASE;
+                    // 不在消息处理里直接开模态窗，排队到消息循环空闲后再执行
+                    try { BeginInvoke(new Action(delegate { HotkeyMode(slot); })); }
+                    catch { }
+                    return;
+                }
             }
             if (Single.ShowMessage != 0 && m.Msg == (int)Single.ShowMessage)
             {
