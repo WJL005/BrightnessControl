@@ -2,6 +2,31 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.8.1] - 2026-12-18
+
+### 优化
+- 首页「虚拟显示驱动」不再用橙色标一个光秃秃的数字：改成蓝色链接「3 个 · 查看详情」，点开列出具体是哪些适配器（如 OrayIddDriver、Virtual Display、投屏/远程软件创建的 IDDCX 适配器），并说明它们没有亮度接口、不会出现在「控制目标」里。
+
+## [1.8.0] - 2026-12-18
+
+### 新增
+- 亮度页新增「关闭内置屏（0%）」入口：外接大屏时可把笔记本屏完全关掉，再点一次「恢复内置屏亮度」或按 Ctrl+Alt+↑ 即回到关闭前的亮度。
+- 顶部新增「上次关闭模式有 N 项没还原」提示条：还原失败会落盘记录，下次启动在顶部提示并可点「重试还原」，也可以选择「忽略」。
+- 首页新增「以管理员身份重启」入口（非管理员启动时显示）：写电源设置、节电策略不再逐次弹 UAC，也不会被本机计划任务拦截。
+
+### 修复
+- 修复亮度为 0% 时程序会抛 `ArgumentOutOfRangeException` 的问题（滑条下限改为 5% 后，回填 0% 读数必须夹到滑条范围）。
+- 免 UAC 的后台任务被本机拦截后会记录时间戳，24 小时内不再反复尝试，避免每次切换模式都白等几十秒。
+
+### 优化
+- 模式切换提速：电源状态改用 PowrProf API 直接读取（不再启动 `powercfg.exe`），原先约 1.8 秒的「备份当前设置」一步降到几十毫秒。
+- 电源计划列表 30 秒内复用缓存，刷新界面不再每次都起 `powercfg /list`。
+- 亮度滑条下限统一为 5%，避免误拖到 0% 造成全黑；每块屏的亮度条同样生效。
+- 同一个值 1.5 秒内重复写入会被跳过，150ms 内的连点只保留最后一次（少写一次约 0.4 秒）。
+- 「撤销上次修改」「立即应用」「关闭并还原」在无备份 / 未勾选「插拔自动锁定」时置灰，悬停仍有原因说明。
+- 「复制状态」失败会自动重试 3 次（间隔 120ms），减少剪贴板被占用时的失败率。
+- 单日日志超过 2MB 自动切分为 `brightness-yyyyMMdd-N.log`，日志页不再越读越慢。
+
 ## [1.7.0] - 2026-12-18
 
 ### 新增
@@ -238,6 +263,9 @@
 - `build.bat` 一键编译 GUI 与 CLI 两个版本。
 - 脱敏处理：移除本机用户名、机器名、显示器型号与私有路径，提供脱敏日志示例。
 
+[1.8.1]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.8.1
+[1.8.0]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.8.0
+[1.7.0]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.7.0
 [1.6.9]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.9
 [1.6.8]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.8
 [1.6.7]: https://github.com/WJL005/BrightnessControl/releases/tag/v1.6.7

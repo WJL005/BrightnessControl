@@ -16,7 +16,7 @@ namespace BrightnessApp
 {
     static class Program
     {
-        public const string Version = "1.7.0";
+        public const string Version = "1.8.1";
         public const string AppName = "屏亮管家";
 
         [STAThread]
@@ -585,6 +585,11 @@ namespace BrightnessApp
             return path;
         }
 
+        // 单日日志超过 2MB 就切成历史分卷，避免一个文件无限变大、日志页越读越慢
+        const long MaxBytes = 2 * 1024 * 1024;
+        static string _day = "";
+        static long _bytes;
+
         public static void Write(string action, string detail)
         {
             try
@@ -592,7 +597,40 @@ namespace BrightnessApp
                 if (!Directory.Exists(Dir)) Directory.CreateDirectory(Dir);
                 string line = string.Format("{0} | {1,-6} | {2}",
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), action, detail);
+                RotateIfNeeded();
                 File.AppendAllText(TodayFile, line + Environment.NewLine, new UTF8Encoding(false));
+                _bytes += Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length;
+            }
+            catch { }
+        }
+
+        // 超限时把当天文件改名成 brightness-yyyyMMdd-1.log，再重新开一个当天文件
+        static void RotateIfNeeded()
+        {
+            string day = DateTime.Now.ToString("yyyyMMdd");
+            string file = Path.Combine(Dir, "brightness-" + day + ".log");
+            try
+            {
+                if (_day != day)
+                {
+                    _day = day;
+                    _bytes = File.Exists(file) ? new FileInfo(file).Length : 0;
+                }
+                if (_bytes < MaxBytes || !File.Exists(file)) return;
+
+                for (int i = 1; i < 100; i++)
+                {
+                    string part = Path.Combine(Dir, "brightness-" + day + "-" + i + ".log");
+                    if (File.Exists(part)) continue;
+                    File.Move(file, part);
+                    _bytes = 0;
+                    string mark = string.Format("{0} | {1,-6} | {2}",
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), "CONFIG",
+                        "log-rotate: brightness-" + day + ".log → " + Path.GetFileName(part));
+                    File.AppendAllText(file, mark + Environment.NewLine, new UTF8Encoding(false));
+                    _bytes += Encoding.UTF8.GetByteCount(mark) + Environment.NewLine.Length;
+                    return;
+                }
             }
             catch { }
         }
@@ -798,8 +836,20 @@ namespace BrightnessApp
             catch { return -1; }
         }
 
+        static List<PowerScheme> _schemes;
+        static DateTime _schemesAt;
+
+        // powercfg /list 要现起一个进程（0.3～1 秒），30 秒内复用上次结果
+        public static void InvalidateSchemes()
+        {
+            _schemes = null;
+        }
+
         public static List<PowerScheme> ListSchemes()
         {
+            if (_schemes != null && (DateTime.Now - _schemesAt).TotalSeconds < 30)
+                return new List<PowerScheme>(_schemes);
+
             var list = new List<PowerScheme>();
             try
             {
@@ -816,7 +866,9 @@ namespace BrightnessApp
                 }
             }
             catch { }
-            return list;
+            _schemes = list;
+            _schemesAt = DateTime.Now;
+            return new List<PowerScheme>(list);
         }
 
         public static PowerState Read()
@@ -841,17 +893,51 @@ namespace BrightnessApp
 
             try
             {
-                Dictionary<string, int[]> map = QueryValues();
-                int[] v;
-                if (map.TryGetValue(SetVideoIdleId, out v)) { s.AcVideoIdle = v[0]; s.DcVideoIdle = v[1]; }
-                if (map.TryGetValue(SetStandbyIdleId, out v)) { s.AcStandbyIdle = v[0]; s.DcStandbyIdle = v[1]; }
-                if (map.TryGetValue(SetMaxCpuId, out v)) { s.AcMaxCpu = v[0]; s.DcMaxCpu = v[1]; }
-                if (map.TryGetValue(SetMinCpuId, out v)) { s.AcMinCpu = v[0]; s.DcMinCpu = v[1]; }
-                if (map.TryGetValue(SetCoolingId, out v)) { s.AcCooling = v[0]; s.DcCooling = v[1]; }
-                if (map.TryGetValue(SetBoostModeId, out v)) { s.AcBoost = v[0]; s.DcBoost = v[1]; }
+                // 优先走 powrprof 直接读：不用启动 powercfg.exe，整组读数从约 1.8 秒降到几十毫秒。
+                // 这样「切换模式」第一步（备份当前设置）就不会再占掉大头。
+                bool fast = false;
+                Guid scheme;
+                if (TryGetActiveScheme(out scheme))
+                {
+                    fast = ReadPair(scheme, SubVideo, SetVideoIdleId, out s.AcVideoIdle, out s.DcVideoIdle)
+                        && ReadPair(scheme, SubSleep, SetStandbyIdleId, out s.AcStandbyIdle, out s.DcStandbyIdle)
+                        && ReadPair(scheme, SubProcessor, SetMaxCpuId, out s.AcMaxCpu, out s.DcMaxCpu)
+                        && ReadPair(scheme, SubProcessor, SetMinCpuId, out s.AcMinCpu, out s.DcMinCpu)
+                        && ReadPair(scheme, SubProcessor, SetCoolingId, out s.AcCooling, out s.DcCooling)
+                        && ReadPair(scheme, SubProcessor, SetBoostModeId, out s.AcBoost, out s.DcBoost);
+                }
+
+                if (!fast)
+                {
+                    Dictionary<string, int[]> map = QueryValues();
+                    int[] v;
+                    if (map.TryGetValue(SetVideoIdleId, out v)) { s.AcVideoIdle = v[0]; s.DcVideoIdle = v[1]; }
+                    if (map.TryGetValue(SetStandbyIdleId, out v)) { s.AcStandbyIdle = v[0]; s.DcStandbyIdle = v[1]; }
+                    if (map.TryGetValue(SetMaxCpuId, out v)) { s.AcMaxCpu = v[0]; s.DcMaxCpu = v[1]; }
+                    if (map.TryGetValue(SetMinCpuId, out v)) { s.AcMinCpu = v[0]; s.DcMinCpu = v[1]; }
+                    if (map.TryGetValue(SetCoolingId, out v)) { s.AcCooling = v[0]; s.DcCooling = v[1]; }
+                    if (map.TryGetValue(SetBoostModeId, out v)) { s.AcBoost = v[0]; s.DcBoost = v[1]; }
+                }
             }
             catch { }
             return s;
+        }
+
+        // 直接读当前计划的 AC + DC 值（不启进程）
+        static bool ReadPair(Guid scheme, string sub, string setting, out int ac, out int dc)
+        {
+            ac = -1;
+            dc = -1;
+            try
+            {
+                Guid gSub = new Guid(sub);
+                Guid gSet = new Guid(setting);
+                uint v;
+                if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref gSub, ref gSet, out v) == 0) ac = (int)v;
+                if (PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref gSub, ref gSet, out v) == 0) dc = (int)v;
+                return ac >= 0 && dc >= 0;
+            }
+            catch { return false; }
         }
 
         static Dictionary<string, int[]> QueryValues()
@@ -1244,6 +1330,17 @@ namespace BrightnessApp
             }
             return false;
         }
+
+        // 剪贴板会被别的程序（输入法、远程桌面、杀毒）短暂占用，外层再多试几次
+        public static bool WriteTextRetry(string text, int attempts, int delayMs)
+        {
+            for (int i = 0; i < attempts; i++)
+            {
+                if (WriteText(text)) return true;
+                if (i < attempts - 1) System.Threading.Thread.Sleep(delayMs);
+            }
+            return false;
+        }
     }
 
     // ── 简单的界面设置持久化 ─────────────────────────────────
@@ -1574,9 +1671,10 @@ namespace BrightnessApp
             return false;
         }
 
-        public static int VirtualAdapterCount()
+        // 逐个列出虚拟显示适配器，用于界面上的「详情」窗
+        public static List<string> VirtualAdapters()
         {
-            int n = 0;
+            var list = new List<string>();
             try
             {
                 using (var s = new ManagementObjectSearcher("SELECT Name FROM Win32_VideoController"))
@@ -1584,12 +1682,17 @@ namespace BrightnessApp
                     foreach (ManagementBaseObject o in s.Get())
                     {
                         string name = Convert.ToString(o["Name"]);
-                        if (!string.IsNullOrEmpty(name) && IsVirtualName(name)) n++;
+                        if (!string.IsNullOrEmpty(name) && IsVirtualName(name)) list.Add(name);
                     }
                 }
             }
             catch { }
-            return n;
+            return list;
+        }
+
+        public static int VirtualAdapterCount()
+        {
+            return VirtualAdapters().Count;
         }
 
         static string _esCache = null;
@@ -2127,6 +2230,9 @@ namespace BrightnessApp
         {
             if (PowerCtl.IsAdmin())
                 return "当前已以管理员身份运行，整个过程无需管理员授权。";
+            if (PolicyRunner.BlockedRecently)
+                return "上次尝试免授权后台任务时被本机拦截，24 小时内不再尝试安装，本次会退回逐次授权（会弹 UAC）。\r\n"
+                     + "想彻底免掉弹窗：关掉本程序，右键 exe「以管理员身份运行」。";
             if (PolicyRunner.IsInstalled() && !PolicyRunner.TaskUnavailable)
                 return "免授权后台任务已就绪，整个过程不会弹出管理员授权窗口。";
             return "首次使用会弹一次管理员授权（UAC），用于安装免授权后台任务，请点「是」；"
@@ -2193,6 +2299,51 @@ namespace BrightnessApp
             catch { }
 
             finish(errs);
+        }
+    }
+
+    // ── 通用信息窗：一段可选中复制的文字 + 关闭 ─────────────────
+    class InfoDialog : Form
+    {
+        public InfoDialog(string title, string body)
+        {
+            Text = title;
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            ClientSize = new Size(540, 330);
+            BackColor = Color.FromArgb(250, 250, 252);
+            try { Font = new Font("Microsoft YaHei UI", 9F); }
+            catch { Font = SystemFonts.DefaultFont; }
+
+            var box = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = true,
+                ScrollBars = ScrollBars.Vertical,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.White
+            };
+            box.SetBounds(14, 14, ClientSize.Width - 28, ClientSize.Height - 62);
+            box.Text = body;
+            box.Select(0, 0);
+
+            var ok = new Button
+            {
+                Text = "关闭",
+                Size = new Size(88, 30),
+                FlatStyle = FlatStyle.System,
+                DialogResult = DialogResult.OK
+            };
+            ok.SetBounds(ClientSize.Width - 88 - 14, ClientSize.Height - 40, 88, 30);
+
+            Controls.Add(box);
+            Controls.Add(ok);
+            AcceptButton = ok;
+            CancelButton = ok;
         }
     }
 
@@ -2420,6 +2571,9 @@ namespace BrightnessApp
         int _value;
         bool _drag;
 
+        // 允许拖到的最低值：默认 5%，避免一拖到 0% 把内置屏拖成全黑又找不到恢复入口
+        public int MinValue = 0;
+
         public event EventHandler ValueChanged;
         public event EventHandler Committed;
 
@@ -2436,7 +2590,8 @@ namespace BrightnessApp
             get { return _value; }
             set
             {
-                int v = Math.Max(0, Math.Min(100, value));
+                int lo = Math.Max(0, Math.Min(95, MinValue));
+                int v = Math.Max(lo, Math.Min(100, value));
                 if (v == _value) return;
                 _value = v;
                 Invalidate();
@@ -2449,7 +2604,8 @@ namespace BrightnessApp
             int pad = 12;
             int w = Math.Max(1, Width - pad * 2);
             int v = (int)Math.Round((x - pad) * 100.0 / w);
-            return Math.Max(0, Math.Min(100, v));
+            int lo = Math.Max(0, Math.Min(95, MinValue));
+            return Math.Max(lo, Math.Min(100, v));
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -2592,6 +2748,8 @@ namespace BrightnessApp
         bool _havePowerSource;
 
         readonly Dictionary<string, Label> _info = new Dictionary<string, Label>();
+        // 这些状态项可以点开看详情（文字显示成蓝色链接）
+        readonly List<string> _infoLinks = new List<string>();
         readonly Label _msg = new Label();
         readonly ListView _list = new ListView();
         readonly Label _lblLogPath = new Label();
@@ -2621,6 +2779,23 @@ namespace BrightnessApp
         // 顶部全局条：整体刷新硬件
         Label _lblHw;
         Button _btnHwRefresh;
+        Panel _topBar;
+        Panel _warnBar;
+        Label _lblPending;
+        Button _btnPendingRetry;
+        Button _btnPendingSkip;
+
+        // 亮度页：关闭内置屏（0%）与恢复入口
+        Button _btnScreenOff;
+        bool _screenOff;
+        int _offPrev = 40;
+
+        // 亮度写入节流 / 去重
+        Timer _applyDelay;
+        int _pendingPercent = -1;
+        int _lastWriteTick;
+        int _lastWriteValue = -1;
+        string _lastWriteTarget = "";
 
         bool _syncing;
         bool _busy;
@@ -2664,6 +2839,17 @@ namespace BrightnessApp
             _flash = new Timer { Interval = 2200 };
             _flash.Tick += (s, e) => { _flash.Stop(); if (!_msgSticky) _msg.Text = ""; };
 
+            // 亮度写入节流：150ms 内又来新值时，只保留最后一次（避免连点/连拖重复写）
+            _applyDelay = new Timer { Interval = 150 };
+            _applyDelay.Tick += (s, e) =>
+            {
+                _applyDelay.Stop();
+                if (_pendingPercent < 0) return;
+                int v = _pendingPercent;
+                _pendingPercent = -1;
+                WriteBrightness(v);
+            };
+
             // 插拔显示器的系统通知会连着来好几条，等冷静 1.5 秒再扫描一次硬件
             _devTimer = new Timer { Interval = 1500 };
             _devTimer.Tick += (s, e) =>
@@ -2692,6 +2878,7 @@ namespace BrightnessApp
                 }
                 EnforceLock(PowerCtl.OnAc());
                 LoadLogs();
+                ShowPendingRestore();
                 _poll.Start();
 
                 // 刚开机时电源服务可能还没就绪（powercfg 返回空），1.5 秒后再校准一次
@@ -2922,6 +3109,7 @@ namespace BrightnessApp
         Control BuildTopBar()
         {
             var bar = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.FromArgb(244, 247, 252) };
+            _topBar = bar;
             bar.Paint += (s, e) =>
             {
                 using (var p = new Pen(Color.FromArgb(224, 230, 240)))
@@ -2941,15 +3129,128 @@ namespace BrightnessApp
             _btnHwRefresh.Size = new Size(124, 28);
             Tip(_btnHwRefresh, "重新扫描当前所有显示器：\r\n• 新插入的显示器会被识别出来，并自动切换为当前调节目标\r\n• 拔掉的显示器会从列表里自动去掉\r\n• 同时刷新屏幕信息、亮度、电源方案和日志\r\n\r\n程序也会在系统报告显示器插拔时自动刷新一次，这里只是手动兜底。");
 
+            // 上次关闭模式有项目没还原时，在顶部多显示一条提示（默认隐藏）
+            _warnBar = new Panel { BackColor = Color.FromArgb(255, 243, 235), Visible = false };
+            _warnBar.SetBounds(0, 44, bar.ClientSize.Width, 34);
+            _warnBar.Paint += (s, e) =>
+            {
+                using (var p = new Pen(Color.FromArgb(240, 205, 180)))
+                    e.Graphics.DrawLine(p, 0, _warnBar.ClientSize.Height - 1, _warnBar.ClientSize.Width, _warnBar.ClientSize.Height - 1);
+            };
+
+            _lblPending = new Label
+            {
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Color.Firebrick,
+                AutoEllipsis = true
+            };
+            _lblPending.SetBounds(16, 0, 480, 34);
+
+            _btnPendingRetry = MakeButton("重试还原", 92, (s, e) => RetryPendingRestore());
+            _btnPendingRetry.Size = new Size(92, 26);
+            _btnPendingSkip = MakeButton("忽略", 60, (s, e) => { ClearPendingRestore(); Flash("已忽略上次未完成的还原项。", false); });
+            _btnPendingSkip.Size = new Size(60, 26);
+
+            Tip(_btnPendingRetry, "用备份文件把上次没还原成功的项目再还原一次。");
+            Tip(_btnPendingSkip, "不再提示这条记录（不会修改任何系统设置）。");
+
+            _warnBar.Controls.Add(_lblPending);
+            _warnBar.Controls.Add(_btnPendingRetry);
+            _warnBar.Controls.Add(_btnPendingSkip);
+
             bar.Controls.Add(_lblHw);
             bar.Controls.Add(_btnHwRefresh);
-            bar.Resize += (s, e) =>
-            {
-                _btnHwRefresh.Left = bar.ClientSize.Width - _btnHwRefresh.Width - 16;
-                _btnHwRefresh.Top = (bar.ClientSize.Height - _btnHwRefresh.Height) / 2;
-                _lblHw.Width = Math.Max(120, _btnHwRefresh.Left - 16 - 12);
-            };
+            bar.Controls.Add(_warnBar);
+            bar.Resize += (s, e) => LayoutTopBar();
             return bar;
+        }
+
+        // 顶部条排版：有「未还原」提示时按钮只占第一行，避免压到下面的提示行
+        void LayoutTopBar()
+        {
+            if (_topBar == null || _btnHwRefresh == null) return;
+            int rowH = (_warnBar != null && _warnBar.Visible) ? 44 : _topBar.ClientSize.Height;
+
+            _btnHwRefresh.Left = _topBar.ClientSize.Width - _btnHwRefresh.Width - 16;
+            _btnHwRefresh.Top = (rowH - _btnHwRefresh.Height) / 2;
+            _lblHw.SetBounds(16, 0, Math.Max(120, _btnHwRefresh.Left - 16 - 12), rowH);
+
+            if (_warnBar == null) return;
+            _warnBar.SetBounds(0, 44, _topBar.ClientSize.Width, 34);
+            _btnPendingSkip.Left = _warnBar.ClientSize.Width - _btnPendingSkip.Width - 16;
+            _btnPendingSkip.Top = (_warnBar.ClientSize.Height - _btnPendingSkip.Height) / 2;
+            _btnPendingRetry.Left = _btnPendingSkip.Left - _btnPendingRetry.Width - 8;
+            _btnPendingRetry.Top = (_warnBar.ClientSize.Height - _btnPendingRetry.Height) / 2;
+            _lblPending.Width = Math.Max(120, _btnPendingRetry.Left - 16 - 10);
+        }
+
+        // 记录 / 显示「上次关闭模式有 N 项没还原」
+        void SetPendingRestore(List<string> errs)
+        {
+            try
+            {
+                int n = errs == null ? 0 : errs.Count;
+                string detail = errs == null ? "" : string.Join("；", errs.ToArray());
+                if (detail.Length > 80) detail = detail.Substring(0, 80) + "…";
+                UiFile.Set("pendingRestore", n + "|" + DateTime.Now.ToString("MM-dd HH:mm") + "|" + detail);
+                LogStore.Write("WARN", "pending-restore: " + n + " 项未还原（" + detail + "）");
+            }
+            catch { }
+            ShowPendingRestore();
+        }
+
+        void ClearPendingRestore()
+        {
+            try { UiFile.Set("pendingRestore", ""); } catch { }
+            ShowPendingRestore();
+        }
+
+        void ShowPendingRestore()
+        {
+            if (_warnBar == null || _topBar == null) return;
+
+            string raw = UiFile.Get("pendingRestore", "");
+            int n = 0;
+            string when = "", detail = "";
+            if (raw.Length > 0)
+            {
+                string[] parts = raw.Split(new char[] { '|' }, 3);
+                if (parts.Length > 0) int.TryParse(parts[0], out n);
+                if (parts.Length > 1) when = parts[1];
+                if (parts.Length > 2) detail = parts[2];
+            }
+
+            bool has = raw.Length > 0;
+            _warnBar.Visible = has;
+            _topBar.Height = has ? 78 : 44;
+            if (!has)
+            {
+                LayoutTopBar();
+                return;
+            }
+
+            if (n <= 0) n = 1;
+            _lblPending.Text = "上次关闭模式有 " + n + " 项没还原（" + when + "）：" + detail;
+            LayoutTopBar();
+        }
+
+        void RetryPendingRestore()
+        {
+            if (_modeRunning)
+            {
+                Flash("正在执行其他操作，请等它完成再重试。", true);
+                return;
+            }
+            if (PowerCtl.LoadSnapshot() == null)
+            {
+                ClearPendingRestore();
+                MessageBox.Show(this, "没找到打开前的备份，无法重试还原。", "重试还原",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try { LogStore.Write("CONFIG", "pending-restore retry"); } catch { }
+            BeginRestoreMode();
         }
 
         static int SafeScreenCount()
@@ -3087,6 +3388,12 @@ namespace BrightnessApp
 
             opts.Controls.Add(_chkBoth);
             opts.Controls.Add(hint);
+
+            _btnScreenOff = MakeButton("关闭内置屏", 104, (s, e) => ToggleScreenOff());
+            _btnScreenOff.Size = new Size(104, 26);
+            _btnScreenOff.Margin = new Padding(28, 0, 0, 0);
+            opts.Controls.Add(_btnScreenOff);
+            Tip(_btnScreenOff, "把内置屏亮度直接降到 0%（全黑），适合外接大屏时暂时不用笔记本屏。\r\n再点一次就恢复到关闭前的亮度；也可以按 Ctrl+Alt+↑ 恢复。\r\n\r\n平时拖动滑条最低只到 5%，就是为了避免误拖成黑屏。");
 
             Tip(_chkBoth, "勾选后，滑杆、预设按钮、快捷键会同时调整所有已连接的屏幕（内置屏 + 全部外接屏）。\r\n取消勾选时只调整「控制目标」里选中的那一块屏。");
             Tip(hint, "全局快捷键：按住 Ctrl+Alt 再按 ↑ / ↓，可把亮度提高/降低 5%，不用先打开窗口。");
@@ -3374,6 +3681,12 @@ namespace BrightnessApp
 
             var bReport = MakeButton("导出诊断报告", 120, (s, e) => ExportReport());
 
+            // 非管理员启动时给一个明确入口：很多写入失败、反复弹 UAC 都是权限引起的
+            var bAdmin = MakeButton("以管理员身份重启", 136, (s, e) => RelaunchAsAdmin());
+            bAdmin.Visible = !PowerCtl.IsAdmin();
+            if (!PowerCtl.IsAdmin() && PolicyRunner.BlockedRecently) bAdmin.Text = "以管理员身份重启（推荐）";
+            Tip(bAdmin, "以管理员身份运行后：写电源设置、节电策略不再需要逐次授权，也不会被本机的计划任务拦截。\r\n会重新启动本程序（当前窗口关闭）。");
+
             Tip(bRefresh, "重新读取屏幕、亮度、电源方案、CPU 频率/占用等信息，并刷新日志列表。\r\n插拔过显示器的话，会一并重新扫描并切到新屏幕（与顶部「整体刷新硬件」相同）。");
             Tip(bReport, "把当前系统状态和最近操作记录导出成 txt 并自动打开，便于排查问题。\r\n报告里不含计算机名和用户名。");
             Tip(bVbOff, "关闭 Vari-Bright，释放性能：把等级设为 0，不再自动压暗画面。\r\n画面更亮、更准，对比度更好，适合看图、看视频、做设计；代价是耗电略增。\r\n\r\n修改需要管理员权限，程序会先备份原值，可用「恢复 Vari-Bright（开启节能）」还原。");
@@ -3383,6 +3696,7 @@ namespace BrightnessApp
             bar.Controls.Add(bVbOn);
             bar.Controls.Add(bRefresh);
             bar.Controls.Add(bReport);
+            bar.Controls.Add(bAdmin);
             return bar;
         }
 
@@ -3404,7 +3718,7 @@ namespace BrightnessApp
             };
             cap.SetBounds(18, 76, 170, 20);
 
-            _track.Minimum = 0;
+            _track.Minimum = 5;   // 下限 5%：拖到全黑很容易让人以为程序坏了
             _track.Maximum = 100;
             _track.TickFrequency = 10;
             _track.SmallChange = 1;
@@ -3488,7 +3802,7 @@ namespace BrightnessApp
 
             Tip(_lblBig, "当前控制目标的亮度百分比。");
             Tip(cap, "当前控制目标的亮度百分比。内置屏走系统 WMI 接口，外接屏走 DDC/CI。");
-            Tip(_track, "拖动滑杆设置亮度，松手约 0.4 秒后自动应用；也可以拖动后点「应用」。");
+            Tip(_track, "拖动滑杆设置亮度，松手约 0.4 秒后自动应用；也可以拖动后点「应用」。\r\n最低只能拖到 5%：要把内置屏完全关掉（0% 全黑），用上方的「关闭内置屏」，再点一次即可恢复。");
             Tip(btnMinus, "在当前亮度基础上减 5%。");
             Tip(btnPlus, "在当前亮度基础上加 5%。");
             Tip(_btnApply, "立即把滑杆上的亮度写入当前控制目标。");
@@ -3557,6 +3871,7 @@ namespace BrightnessApp
                 row.Cap.Text = ShortTarget(t.Name);
 
                 row.Bar.SetBounds(202, y, 360, 32);
+                row.Bar.MinValue = 5;   // 下限 5%，避免一拖到底变全黑
 
                 row.Pct.AutoSize = false;
                 row.Pct.SetBounds(570, y + 6, 60, 20);
@@ -3572,7 +3887,7 @@ namespace BrightnessApp
                 row.Bar.Committed += delegate { ApplyLevelRow(cap.Target, cap.Bar.Value); };
 
                 Tip(row.Bar, t.Internal
-                    ? "拖动可直接调内置屏亮度；松手后约 0.3 秒写入，不用先切「控制目标」。"
+                    ? "拖动可直接调内置屏亮度；松手后约 0.3 秒写入，不用先切「控制目标」。\r\n最低 5%：要完全关掉内置屏，用上方的「关闭内置屏」。"
                     : "拖动可直接调 " + ShortTarget(t.Name) + " 的亮度；显示器不支持 DDC 时显示「—」，拖动无效。");
 
                 _levelHost.Controls.Add(row.Cap);
@@ -3612,7 +3927,7 @@ namespace BrightnessApp
             }
 
             _syncing = true;
-            try { _track.Value = Clamp(v); } finally { _syncing = false; }
+            try { _track.Value = TrackValue(v); } finally { _syncing = false; }
             _lblBig.Text = Clamp(v) + "%";
 
             _busy = true;
@@ -3843,14 +4158,18 @@ namespace BrightnessApp
 
                     if (errs.Count == 0)
                     {
+                        ClearPendingRestore();
                         using (var dlg = new AutoDialog("已完成", "已关闭，并还原到打开前的状态。", false, 3))
                             dlg.ShowDialog(this);
                     }
                     else
                     {
+                        // 落盘记录：下次启动在顶部提示，可一键重试
+                        SetPendingRestore(errs);
                         string bad = "已关闭，部分还原失败：" + string.Join("；", errs.ToArray());
                         ShowPowerMsg(bad, true);
-                        MessageBox.Show(this, bad, "部分完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(this, bad + "\r\n\r\n已记录，下次启动会在顶部提示，可点「重试还原」。", "部分完成",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 });
         }
@@ -4195,14 +4514,22 @@ namespace BrightnessApp
             gb.Controls.Add(_lockDc);
 
             _btnLockRestore.Text = "关闭并还原";
-            _btnLockRestore.SetBounds(492, 158, 120, 28);
+            _btnLockRestore.SetBounds(0, 0, 120, 28);
+            _btnLockRestore.Dock = DockStyle.Fill;
             _btnLockRestore.Click += (s, e) => RestoreLockBackup();
-            gb.Controls.Add(_btnLockRestore);
+            var hostLockRestore = new Panel { BackColor = Color.Transparent };
+            hostLockRestore.SetBounds(492, 158, 120, 28);
+            hostLockRestore.Controls.Add(_btnLockRestore);
+            gb.Controls.Add(hostLockRestore);
 
             _btnLockApply.Text = "立即应用";
-            _btnLockApply.SetBounds(620, 158, 100, 28);
+            _btnLockApply.SetBounds(0, 0, 100, 28);
+            _btnLockApply.Dock = DockStyle.Fill;
             _btnLockApply.Click += (s, e) => ApplyLockNow();
-            gb.Controls.Add(_btnLockApply);
+            var hostLockApply = new Panel { BackColor = Color.Transparent };
+            hostLockApply.SetBounds(620, 158, 100, 28);
+            hostLockApply.Controls.Add(_btnLockApply);
+            gb.Controls.Add(hostLockApply);
 
             _chkSaver.Text = "节电模式常开";
             _chkSaver.SetBounds(730, 162, 120, 22);
@@ -4249,8 +4576,8 @@ namespace BrightnessApp
             Tip(_chkLock, "插拔电源时自动切换电源模式：插电用一个模式、电池用另一个模式，并持续检查纠正。");
             Tip(_lockAc, "插电时强制使用的电源模式。锁定后会定期检查，被系统改回时自动再设回去。");
             Tip(_lockDc, "使用电池时强制使用的电源模式。");
-            Tip(_btnLockRestore, "关闭插拔自动锁定，并把锁定期间改过的电源模式还原成锁定前的值。");
-            Tip(_btnLockApply, "不等插拔事件，立即按当前选择强制应用一次电源模式。");
+            Tip(_btnLockRestore, "勾选「插拔自动锁定」后才可用：关闭锁定，并把锁定期间改过的电源模式还原成锁定前的值。");
+            Tip(_btnLockApply, "勾选「插拔自动锁定」后才可用：不等插拔事件，立即按当前选择强制应用一次电源模式。");
             Tip(_chkSaver, "让 Windows 的「节电模式」（Battery Saver）常开，即使插着电源也生效。\r\n它会限制后台活动、可能压暗屏幕，以换取更低功耗。");
             Tip(_btnRestoreAllPower, "把本程序改过的全部电源相关设置还原到最初的备份。");
             Tip(_btnElevate, "当前权限不足以写电源设置时，以管理员身份重新启动本程序。");
@@ -4264,6 +4591,7 @@ namespace BrightnessApp
                 hint.Width = Math.Max(120, gb.ClientSize.Width - 24 - (_btnElevate.Visible ? 136 : 0));
             };
             LayoutPowerPanel(gb);
+            SyncLockButtons();
 
             return gb;
         }
@@ -4413,6 +4741,8 @@ namespace BrightnessApp
                 }
                 finally { _lockSyncing = false; }
 
+                _btnUndoPower.Enabled = PowerCtl.LoadSnapshot() != null;   // 没有备份就别假装能撤销
+                SyncLockButtons();
                 RefreshModeToggles();
             }
             catch (Exception ex)
@@ -4420,6 +4750,14 @@ namespace BrightnessApp
                 try { LogStore.Write("WARN", "refresh-power: " + ex.Message); } catch { }
             }
             finally { _powerSyncing = false; }
+        }
+
+        // 「立即应用」「关闭并还原」只有在勾选「插拔自动锁定」后才有意义
+        void SyncLockButtons()
+        {
+            bool on = _chkLock.Checked;
+            if (_btnLockApply != null) _btnLockApply.Enabled = on;
+            if (_btnLockRestore != null) _btnLockRestore.Enabled = on;
         }
 
         void ApplyPreset(int kind)
@@ -4737,11 +5075,14 @@ namespace BrightnessApp
             sb.AppendLine("插拔锁定：" + (UiFile.Get("lockMode", "0") == "1" ? "开" : "关")
                 + "；节电模式常开：" + (SaverPolicy.IsOn() ? "开" : "关"));
             // 远程桌面/自动化环境里 OLE 的 Flush 会抛“所请求的剪贴板操作失败”，
-            // 这里改用 Win32 直接写入，失败时重试
-            if (Clip.WriteText(sb.ToString()))
+            // 这里改用 Win32 直写，失败时再重试 3 次（每次间隔 120ms）
+            if (Clip.WriteTextRetry(sb.ToString(), 3, 120))
                 ShowPowerMsg("当前状态已复制到剪贴板。", false);
             else
-                ShowPowerMsg("复制失败：剪贴板被占用，请稍后再试。", true);
+            {
+                LogStore.Write("WARN", "clipboard-fail: 重试 3 次仍未写入剪贴板");
+                ShowPowerMsg("复制失败：剪贴板被其他程序占用，请稍后再试。", true);
+            }
         }
 
         // ── 插拔自动锁定模式 ─────────────────────────────────
@@ -4923,6 +5264,7 @@ namespace BrightnessApp
             UiFile.Set("lockDc", OverlayGuidAt(_lockDc));
             _lockAc.Enabled = true;
             _lockDc.Enabled = true;
+            SyncLockButtons();
 
             string acName = PowerCtl.OverlayName(OverlayGuidAt(_lockAc));
             string dcName = PowerCtl.OverlayName(OverlayGuidAt(_lockDc));
@@ -4944,6 +5286,7 @@ namespace BrightnessApp
             _lockDc.Enabled = false;
             _lockSyncing = false;
             UiFile.Set("lockMode", "0");
+            SyncLockButtons();
 
             if (!wasOn && snap == null)
             {
@@ -5057,7 +5400,7 @@ namespace BrightnessApp
                 case "Vari-Bright":
                     return "AMD 显卡的低功耗显示技术：自动降低背光电流和对比度来省电。\r\n等级越高省电越明显，但画面可能偏灰偏暗。可在「状态」页顶部按钮一键关闭或恢复。";
                 case "虚拟显示驱动":
-                    return "远程桌面、投屏、虚拟显示器等软件创建的虚拟显示适配器，可能影响亮度接口的可用性。";
+                    return "远程桌面、投屏、虚拟显示器等软件创建的虚拟显示适配器，可能影响亮度接口的可用性。\r\n点这一项的数值可以看具体是哪些适配器。";
                 case "电池":
                     return "电池剩余电量与当前供电状态（已接电源 / 使用电池）。";
                 case "剩余时间":
@@ -5139,6 +5482,7 @@ namespace BrightnessApp
                 string t1 = InfoTip(captions[i]);
                 Tip(c1, t1);
                 Tip(v1, t1);
+                if (captions[i] == "虚拟显示驱动") MakeLink(v1, captions[i], (s, e) => ShowVirtualAdapters());
 
                 if (i + 1 < captions.Length)
                 {
@@ -5150,6 +5494,7 @@ namespace BrightnessApp
                     string t2 = InfoTip(captions[i + 1]);
                     Tip(c2, t2);
                     Tip(v2, t2);
+                    if (captions[i + 1] == "虚拟显示驱动") MakeLink(v2, captions[i + 1], (s, e) => ShowVirtualAdapters());
                 }
             }
 
@@ -5178,6 +5523,44 @@ namespace BrightnessApp
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true
             };
+        }
+
+        // 把状态值做成可点的「链接」样式（蓝色 + 下划线 + 手型），并登记为可点项
+        void MakeLink(Label lb, string key, EventHandler onClick)
+        {
+            if (!_infoLinks.Contains(key)) _infoLinks.Add(key);
+            lb.ForeColor = Color.FromArgb(0, 102, 190);
+            lb.Cursor = Cursors.Hand;
+            try { lb.Font = new Font(lb.Font, FontStyle.Underline); } catch { }
+            lb.Click += onClick;
+        }
+
+        // 「虚拟显示驱动」的详情：列出到底是哪些软件创建的适配器
+        void ShowVirtualAdapters()
+        {
+            List<string> list = SysInfo.VirtualAdapters();
+            var sb = new StringBuilder();
+            if (list.Count == 0)
+            {
+                sb.AppendLine("当前没有检测到虚拟显示适配器。");
+            }
+            else
+            {
+                sb.AppendLine("检测到 " + list.Count + " 个虚拟显示适配器：");
+                sb.AppendLine();
+                for (int i = 0; i < list.Count; i++)
+                    sb.AppendLine("  " + (i + 1) + ". " + list[i]);
+            }
+            sb.AppendLine();
+            sb.AppendLine("说明：");
+            sb.AppendLine("• 它们由远程桌面、投屏 / 串流、虚拟显示器等软件创建，不是真实的显示器。");
+            sb.AppendLine("• 这类适配器没有亮度接口（WMI / DDC-CI），所以不会出现在「控制目标」里。");
+            sb.AppendLine("• 没有投屏、远程连接时也可能常驻 1～2 个，属正常现象。");
+            sb.AppendLine("• 若数量突然变多，通常是某个投屏 / 远程软件在后台运行。");
+
+            using (var dlg = new InfoDialog("虚拟显示驱动 · 详情", sb.ToString()))
+                dlg.ShowDialog(this);
+            try { LogStore.Write("CONFIG", "virtual-adapters: " + list.Count + " 个（查看详情）"); } catch { }
         }
 
         Control BuildLogPanel()
@@ -5363,6 +5746,17 @@ namespace BrightnessApp
             return Math.Max(0, Math.Min(100, v));
         }
 
+        // 滑条下限是 5%，但实际亮度可能是 0%（关闭内置屏），
+        // 直接给 TrackBar.Value 赋 0 会抛 ArgumentOutOfRangeException，必须先夹到滑条范围
+        int TrackValue(int v)
+        {
+            int lo = _track.Minimum;
+            int hi = _track.Maximum;
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            return v;
+        }
+
         void SyncFromTarget()
         {
             MonitorTarget t = CurrentTarget();
@@ -5372,7 +5766,7 @@ namespace BrightnessApp
                 int v = TargetGet(t);
                 _lastKnown = v;
                 _syncing = true;
-                if (_track.Value != Clamp(v)) _track.Value = Clamp(v);
+                if (_track.Value != TrackValue(v)) _track.Value = TrackValue(v);
                 _lblBig.Text = v + "%";
                 _syncing = false;
                 _msg.Text = "";
@@ -5389,6 +5783,41 @@ namespace BrightnessApp
         {
             if (_busy) return;
 
+            // 150ms 内又来新值：只保留最后一次，等这一小段过去再写
+            int since = Environment.TickCount - _lastWriteTick;
+            if (_lastWriteTick != 0 && since >= 0 && since < 150)
+            {
+                _pendingPercent = percent;
+                _applyDelay.Stop();
+                _applyDelay.Interval = 150 - since;
+                _applyDelay.Start();
+                LogStore.Write("CONFIG", "apply-throttle value=" + percent + " wait=" + (150 - since) + "ms");
+                return;
+            }
+            WriteBrightness(percent);
+        }
+
+        void WriteBrightness(int percent)
+        {
+            if (_busy) return;
+
+            MonitorTarget cur = CurrentTarget();
+            string name = cur == null ? "" : cur.Name;
+
+            // 同一个值、同一块屏，1.5 秒内重复请求就不再写一次（松手写入 + 防抖写入会撞车）
+            int since = Environment.TickCount - _lastWriteTick;
+            if (_lastWriteValue == percent && _lastWriteTarget == name
+                && _lastWriteTick != 0 && since >= 0 && since < 1500)
+            {
+                LogStore.Write("CONFIG", "apply-skip duplicate value=" + percent
+                    + " target=" + name + " after=" + since + "ms");
+                return;
+            }
+
+            _lastWriteTick = Environment.TickCount;
+            _lastWriteValue = percent;
+            _lastWriteTarget = name;
+
             if (_chkBoth.Checked && _targets.Count > 0)
             {
                 _busy = true;
@@ -5404,7 +5833,6 @@ namespace BrightnessApp
                 return;
             }
 
-            MonitorTarget cur = CurrentTarget();
             if (cur == null) return;
 
             _busy = true;
@@ -5453,13 +5881,14 @@ namespace BrightnessApp
             }
 
             if (!t.Internal) _extKnown = after;
+            if (after > 0) ResetScreenOffState();
 
             bool isCurrent = ReferenceEquals(t, CurrentTarget());
             if (isCurrent)
             {
                 _lastKnown = after;
                 _syncing = true;
-                if (after >= 0 && _track.Value != Clamp(after)) _track.Value = Clamp(after);
+                if (after >= 0 && _track.Value != TrackValue(after)) _track.Value = TrackValue(after);
                 _lblBig.Text = (after >= 0 ? after + "%" : "--%");
                 _syncing = false;
             }
@@ -5486,10 +5915,80 @@ namespace BrightnessApp
             if (!error) _flash.Start();
         }
 
+        // 需要一直留在界面上的提示（例如「内置屏已关闭」），点别的操作后再被普通提示覆盖
+        void FlashSticky(string text)
+        {
+            _msgSticky = true;
+            _msg.ForeColor = Color.FromArgb(170, 84, 0);
+            _msg.Text = text;
+            _flash.Stop();
+        }
+
+        // 关闭 / 恢复内置屏：滑条下限是 5%，真正全黑走这个明确入口，随时一点就回来
+        void ToggleScreenOff()
+        {
+            if (_busy) return;
+
+            MonitorTarget inner = null;
+            foreach (MonitorTarget t in _targets)
+                if (t.Internal) { inner = t; break; }
+            if (inner == null)
+            {
+                Flash("没有检测到内置屏。", true);
+                return;
+            }
+
+            if (!_screenOff)
+            {
+                int prev = _lastKnown;
+                if (prev < 20) prev = 40;
+                _busy = true;
+                try
+                {
+                    bool ok = ApplyOne(inner, 0);
+                    RefreshStatus();
+                    LoadLogs();
+                    if (!ok) return;
+                }
+                finally { _busy = false; }
+
+                _offPrev = prev;
+                _screenOff = true;
+                _btnScreenOff.Text = "恢复内置屏亮度";
+                FlashSticky("内置屏已关闭（0%）：点「恢复内置屏亮度」或按 Ctrl+Alt+↑ 恢复。");
+                LogStore.Write("CONFIG", "screen-off: 内置屏亮度 0%，恢复值 " + prev + "%");
+            }
+            else
+            {
+                int back = _offPrev > 0 ? _offPrev : 40;
+                _busy = true;
+                try
+                {
+                    bool ok = ApplyOne(inner, back);
+                    RefreshStatus();
+                    LoadLogs();
+                    if (!ok) return;
+                }
+                finally { _busy = false; }
+
+                ResetScreenOffState();
+                Flash("已恢复内置屏亮度到 " + back + "%。", false);
+                LogStore.Write("CONFIG", "screen-on: 内置屏亮度恢复为 " + back + "%");
+            }
+        }
+
+        void ResetScreenOffState()
+        {
+            if (!_screenOff) return;
+            _screenOff = false;
+            if (_btnScreenOff != null) _btnScreenOff.Text = "关闭内置屏";
+        }
+
         void Nudge(int delta)
         {
             if (_busy) return;
             int v = Clamp(_track.Value + delta);
+            if (v < 5) v = 5;   // 快捷键也不允许把屏幕拖成全黑
             _syncing = true;
             _track.Value = v;
             _lblBig.Text = v + "%";
@@ -5756,8 +6255,9 @@ namespace BrightnessApp
                             t.Name, _lastKnown, cur));
 
                     _lastKnown = cur;
+                    if (cur > 0) ResetScreenOffState();
                     _syncing = true;
-                    _track.Value = Clamp(cur);
+                    _track.Value = TrackValue(cur);
                     _lblBig.Text = cur + "%";
                     _syncing = false;
 
@@ -5780,10 +6280,10 @@ namespace BrightnessApp
                 if (bright >= 0)
                 {
                     _lblBig.Text = bright + "%";
-                    if (_track.Value != Clamp(bright))
+                    if (_track.Value != TrackValue(bright))
                     {
                         _syncing = true;
-                        _track.Value = Clamp(bright);
+                        _track.Value = TrackValue(bright);
                         _syncing = false;
                     }
                 }
@@ -5823,7 +6323,8 @@ namespace BrightnessApp
                 Set("变暗后亮度", dimmed + "%", false);
                 Set("显示器超时", timeout > 0 ? (timeout / 60) + " 分钟" : "从不", false);
                 Set("Vari-Bright", vb == "未找到" ? "未找到" : ("等级 " + vb), vb != "0" && vb != "未找到");
-                Set("虚拟显示驱动", SysInfo.VirtualAdapterCount() + " 个", SysInfo.VirtualAdapterCount() > 0);
+                int vd = SysInfo.VirtualAdapterCount();
+                Set("虚拟显示驱动", vd == 0 ? "无 · 查看详情" : (vd + " 个 · 查看详情"), false);
                 Set("电池", SysInfo.BatteryText(), false);
                 Set("剩余时间", SysInfo.BatteryRemaining(), false);
                 UpdateCpuMeter();
@@ -5882,7 +6383,8 @@ namespace BrightnessApp
             if (_info.TryGetValue(key, out lb))
             {
                 lb.Text = value;
-                lb.ForeColor = warn ? Color.DarkOrange : Color.FromArgb(30, 30, 40);
+                if (_infoLinks.Contains(key)) lb.ForeColor = Color.FromArgb(0, 102, 190);
+                else lb.ForeColor = warn ? Color.DarkOrange : Color.FromArgb(30, 30, 40);
             }
         }
 
@@ -6086,6 +6588,34 @@ namespace BrightnessApp
             catch { return false; }
         }
 
+        // 上次被本机安全软件/策略拦截的时间（24 小时内不再反复尝试，避免每次都白等几十秒）
+        public static bool BlockedRecently
+        {
+            get
+            {
+                try
+                {
+                    string v = UiFile.Get("taskBlockedAt", "");
+                    if (v.Length == 0) return false;
+                    DateTime at;
+                    if (!DateTime.TryParse(v, out at)) return false;
+                    return (DateTime.Now - at).TotalHours < 24;
+                }
+                catch { return false; }
+            }
+        }
+
+        public static void MarkBlocked(string why)
+        {
+            try
+            {
+                UiFile.Set("taskBlockedAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                UiFile.Set("taskBlockedWhy", (why == null ? "" : why).Replace("\r", " ").Replace("\n", " "));
+                LogStore.Write("CONFIG", "policy-task blocked-24h: " + why);
+            }
+            catch { }
+        }
+
         // 写入临时脚本并以管理员身份执行（会弹一次 UAC）
         public static bool RunElevatedScript(string text, string fileName, out string msg)
         {
@@ -6141,6 +6671,7 @@ namespace BrightnessApp
                 _taskUnavailable = true;
                 msg = "本机拦截了后台任务，已回退到逐次授权（" + msg + "）";
                 try { LogStore.Write("WARN", "policy-task selftest: " + msg); } catch { }
+                MarkBlocked(msg);
                 return false;
             }
 
@@ -6219,6 +6750,7 @@ namespace BrightnessApp
                         try { p.Kill(); } catch { }
                         msg = "触发后台任务超时";
                         _taskUnavailable = true;
+                        MarkBlocked(msg);
                         return false;
                     }
                     if (p.ExitCode != 0)
@@ -6226,6 +6758,7 @@ namespace BrightnessApp
                         msg = "无法启动后台任务（错误码 " + p.ExitCode + "）"
                             + (stderr.Trim().Length > 0 ? "：" + stderr.Trim() : "");
                         _taskUnavailable = true;
+                        MarkBlocked(msg);
                         return false;
                     }
                 }
@@ -6250,6 +6783,7 @@ namespace BrightnessApp
                 }
                 msg = "后台任务 " + (timeoutMs / 1000) + " 秒内未完成";
                 _taskUnavailable = true;
+                MarkBlocked(msg);
                 return false;
             }
             catch (Exception ex)
@@ -6470,7 +7004,8 @@ namespace BrightnessApp
             }
 
             bool installed = PolicyRunner.IsInstalled();
-            if (!installed && !PolicyRunner.AutoInstallFailed && !PolicyRunner.TaskUnavailable)
+            if (!installed && !PolicyRunner.AutoInstallFailed && !PolicyRunner.TaskUnavailable
+                && !PolicyRunner.BlockedRecently)
             {
                 string imsg;
                 installed = PolicyRunner.Install(out imsg);
@@ -6480,7 +7015,7 @@ namespace BrightnessApp
                     try { LogStore.Write("WARN", "policy-task install: " + imsg); } catch { }
                 }
             }
-            if (installed && !PolicyRunner.TaskUnavailable)
+            if (installed && !PolicyRunner.TaskUnavailable && !PolicyRunner.BlockedRecently)
             {
                 if (PolicyRunner.Execute(op, out msg, 4000)) return true;
                 try { LogStore.Write("WARN", "policy-task: " + msg + "；改用直接提权"); } catch { }
