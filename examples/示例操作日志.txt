@@ -1,16 +1,25 @@
 # 亮度控制工具 - 操作日志示例（已脱敏）
 # 真实运行时日志位于 logs\brightness-YYYYMMDD.log，此处为脱敏样例
 
-YYYY-MM-DD HH:MM:SS | SET    | req=78; before=98; after=78; result=OK | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | SET    | req=87; before=78; after=87; result=OK | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | FAIL   | req=80; before=-1; error=指定的转换无效。 | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | FAIL   | req=80; before=-1; error=指定的转换无效。 | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | FAIL   | req=80; before=-1; error=指定的转换无效。 | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | FAIL   | req=80; before=-1; error=指定的转换无效。 | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | CHANGE | from=87; to=80 | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | SET    | req=80; before=80; after=80; result=OK | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | SET    | target=外接显示器（DDC）; req=0; before=85; after=0; result=OK | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | CHANGE | target=内置面板（WMI）; from=89; to=100 | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | REPORT | file=report-YYYYMMDD-HHMMSS.txt | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | FIX    | -Target VariBright -Restore -Apply | user=<用户名> | host=<主机名>
-YYYY-MM-DD HH:MM:SS | WARN   | read-before-failed: InvalidCastException: 指定的转换无效。 @在 BrightnessApp.Brightness.Get() | user=<用户名> | host=<主机名>
+YYYY-MM-DD HH:MM:SS | SET    | target=内置屏（WMI）; source=主滑条; req=78; before=98; after=78; result=OK; elapsed=352ms
+YYYY-MM-DD HH:MM:SS | SET    | target=外接屏（DDC）; source=预设 80%; req=80; before=78; after=80; result=OK; elapsed=541ms
+YYYY-MM-DD HH:MM:SS | SET    | target=内置屏（WMI）; source=快捷键 Ctrl+Alt+↑; req=83; before=78; after=83; result=OK; elapsed=349ms
+YYYY-MM-DD HH:MM:SS | CONFIG | apply-skip duplicate value=80 target=内置屏（WMI） after=412ms; source=应用按钮
+YYYY-MM-DD HH:MM:SS | UI     | page=亮度; control=应用; elapsed=719ms; at=23:02:55; gap=0.8s; detail=source=应用按钮; target=内置屏（WMI）; req=84; result=OK 84%→84% in 353ms
+YYYY-MM-DD HH:MM:SS | UI     | page=亮度; control=主亮度滑条; elapsed=1240ms; at=23:05:12; gap=6.3s; detail=from=84 → 62
+YYYY-MM-DD HH:MM:SS | UI     | page=电源; control=插电-关屏; elapsed=n/a; at=23:06:02; gap=2.1s; detail=pick=1800ms; from=5 分钟 → 10 分钟
+YYYY-MM-DD HH:MM:SS | UI     | page=电源; control=应用并备份; elapsed=4210ms; at=23:06:20; gap=18.0s; detail=changes=2; 插电 · 关屏：5 分钟 → 10 分钟 | 电池 · 睡眠：10 分钟 → 15 分钟; result=OK
+YYYY-MM-DD HH:MM:SS | UI     | page=快速设置; control=开关-释放全部性能; elapsed=120ms; at=23:07:01; gap=41.0s; detail=source=点击开关; want=on
+YYYY-MM-DD HH:MM:SS | UI     | page=快速设置; control=确认框-释放全部性能; elapsed=n/a; at=23:07:03; gap=2.0s; detail=result=OK; wait=1832ms
+YYYY-MM-DD HH:MM:SS | CONFIG | mode-start: 正在释放全部性能 steps=7 admin=False
+YYYY-MM-DD HH:MM:SS | CONFIG | mode-step 218ms → 备份当前设置并切换为「更好的性能」
+YYYY-MM-DD HH:MM:SS | CONFIG | mode-end: 正在释放全部性能 9841ms errors=0
+YYYY-MM-DD HH:MM:SS | UI     | page=快速设置; control=切换页面; elapsed=95ms; at=23:09:30; gap=141.0s; detail=to=日志; dwell=132.4s
+YYYY-MM-DD HH:MM:SS | UI     | page=顶部条; control=整体刷新硬件; elapsed=594ms; at=23:10:02; gap=32.0s; detail=targets=2; ext=1; added=外接屏（DDC）
+YYYY-MM-DD HH:MM:SS | UI     | page=托盘; control=80%; elapsed=752ms; at=23:11:15; gap=73.0s; detail=menu=tray; source=托盘; target=内置屏（WMI）; req=80; result=OK 84%→80% in 360ms
+YYYY-MM-DD HH:MM:SS | UI     | page=窗口; control=最小化到任务栏; elapsed=n/a; at=23:12:40; gap=85.0s; detail=
+YYYY-MM-DD HH:MM:SS | CHANGE | target=内置屏（WMI）; from=87; to=80
+YYYY-MM-DD HH:MM:SS | FAIL   | target=外接屏（DDC）; source=单屏亮度条; req=80; before=-1; error=no-brightness-interface
+YYYY-MM-DD HH:MM:SS | WARN   | target=内置屏（WMI）; source=预设 60%; read-before-failed: InvalidCastException: 指定的转换无效。 @在 BrightnessApp.Brightness.Get()
+YYYY-MM-DD HH:MM:SS | REPORT | file=report-YYYYMMDD-HHMMSS.txt
+YYYY-MM-DD HH:MM:SS | FIX    | -Target VariBright -Restore -Apply
